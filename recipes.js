@@ -40,8 +40,6 @@ window.MEAL_PREP_DATA = {
         { id: "pork_tenderloin", name: "猪里脊", en: "Pork Tenderloin", rawFridgeDays: 3 },
         { id: "ground_pork", name: "瘦猪肉末", en: "Ground Pork", rawFridgeDays: 2 },
         { id: "shrimp", name: "去壳大虾仁", en: "Peeled Shrimp", rawFridgeDays: 2 },
-        { id: "salmon", name: "三文鱼柳", en: "Salmon Fillets", rawFridgeDays: 2 },
-        { id: "white_fish", name: "龙利鱼 / 罗非鱼柳", en: "Swai / Tilapia", rawFridgeDays: 2 },
         { id: "eggs", name: "鸡蛋", en: "Eggs" }
       ]
     },
@@ -66,8 +64,7 @@ window.MEAL_PREP_DATA = {
         { id: "cherry_tomato", name: "圣女果", en: "Cherry Tomatoes" },
         { id: "mini_cucumber", name: "水果黄瓜", en: "Persian Cucumbers" },
         { id: "corn", name: "甜玉米 / 玉米粒", en: "Sweet Corn" },
-        { id: "chestnut", name: "熟板栗仁", en: "Chestnuts" },
-        { id: "lemon", name: "柠檬", en: "Lemon" }
+        { id: "chestnut", name: "熟板栗仁", en: "Chestnuts" }
       ]
     },
     {
@@ -591,81 +588,86 @@ window.MEAL_PREP_DATA = {
       reheatTip: "虾仁微波复热时间要短！高火 1–1.5 分钟热透即可，避免过度加热变老。"
     },
     {
-      id: "af_lemon_salmon",
-      name: "柠檬黑椒烤三文鱼",
-      subtitle: "富含 Omega-3，空气炸锅 10 分钟嫩到爆汁",
+      id: "af_char_siu_pork",
+      name: "蒜香蜜汁叉烧烤猪梅花肉",
+      subtitle: "微焦咸甜、汁水锁得牢，广式叉烧风味的零失败空气炸锅版",
       slot: "af_main",
       category: "main",
       appliance: "air_fryer",
-      proteinGroup: "seafood",
-      veggieKeys: ["lemon"],
-      spicy: false,
-      hasSeafood: true,
-      prepTimeMin: 5,
-      cookTimeMin: 11,
-      servings: "约 2–3 盒主菜量",
-      shelfLifeDays: 2,
-      eatPriority: "early",
-      reheatScore: 4,
-      difficulty: "零失败",
-      tags: ["优质脂肪", "美超性价比之王", "前2天优先吃"],
-      ingredients: [
-        { id: "salmon", name: "三文鱼柳", en: "Atlantic Salmon Fillets", amount: "450g (约 2–3 块 / 1 lb)", aisle: "protein", usTip: "Costco / Trader Joe's 独立真空包装冷冻或鲜切三文鱼柳超方便" },
-        { id: "lemon", name: "黄柠檬", en: "Fresh Lemon", amount: "半个（切片+挤汁）", aisle: "produce" }
-      ],
-      seasonings: [
-        { id: "soy_sauce", name: "生抽（中式提鲜可选）", amount: "1 大勺" },
-        { id: "garlic", name: "蒜粉或蒜末", amount: "半小勺" },
-        { id: "black_pepper", name: "黑胡椒", amount: "1 小勺" },
-        { id: "olive_oil", name: "橄榄油", amount: "1 小勺" }
-      ],
-      steps: [
-        "三文鱼用厨房纸吸干水分，切成单顿份量（每块约 150g）。",
-        "表面均匀抹一点橄榄油、生抽（或半小勺盐）、黑胡椒和蒜粉，鱼皮朝下放在垫了锡纸的空气炸锅里。",
-        "鱼肉上放 1–2 片薄柠檬片，375°F (190°C) 烤 10–12 分钟（无需翻面），用叉子轻戳能轻松分层即熟。"
-      ],
-      tips: "三文鱼自带丰富鱼油，几乎不用多放油；建议放备餐后第 1–2 天先吃。",
-      reheatTip: "微波中高火（70% 火力）热 1.5 分钟比全高火更不易腥、口感更嫩。"
-    },
-    {
-      id: "af_garlic_white_fish",
-      name: "蒜蓉椒盐烤龙利鱼 / 罗非鱼柳",
-      subtitle: "零鱼刺、超低脂、高蛋白，价格极其亲民",
-      slot: "af_main",
-      category: "main",
-      appliance: "air_fryer",
-      proteinGroup: "seafood",
+      proteinGroup: "pork",
       veggieKeys: [],
       spicy: false,
-      hasSeafood: true,
-      prepTimeMin: 6,
-      marinateMin: 10,
-      cookTimeMin: 12,
-      servings: "约 2–3 盒主菜量",
-      shelfLifeDays: 2,
-      eatPriority: "early",
-      reheatScore: 4,
+      hasSeafood: false,
+      prepTimeMin: 8,
+      marinateMin: 15,
+      cookTimeMin: 16,
+      servings: "约 3 盒主菜量",
+      shelfLifeDays: 4,
+      eatPriority: "any",
+      reheatScore: 5,
       difficulty: "零失败",
-      tags: ["无刺嫩滑", "低卡减脂", "前2天优先吃"],
+      tags: ["咸甜下饭", "嫩滑不柴", "超耐复热"],
       ingredients: [
-        { id: "white_fish", name: "龙利鱼 / 巴沙鱼 / 罗非鱼柳", en: "Swai / Basa / Tilapia Fillets", amount: "500g (约 1.1 lb)", aisle: "protein", usTip: "美超冷冻海鲜区 Tilapia 或亚超 Swai/Basa Fillets，均已去皮去刺" }
+        { id: "pork_shoulder", name: "猪梅花肉（带少量油花）", en: "Boneless Pork Shoulder / Country-Style Pork Ribs", amount: "500g (约 1.1 lb)", aisle: "protein", usTip: "选 Boneless Country-Style Pork Ribs 或 Pork Shoulder，切厚片烤出来外焦里嫩绝不柴" }
       ],
       seasonings: [
-        { id: "garlic", name: "蒜末", amount: "1.5 大勺" },
-        { id: "soy_sauce", name: "生抽", amount: "1.5 大勺" },
-        { id: "oyster_sauce", name: "蚝油", amount: "1 大勺" },
+        { id: "soy_sauce", name: "生抽", amount: "2 大勺" },
+        { id: "dark_soy", name: "老抽", amount: "0.5 大勺（上色）" },
+        { id: "oyster_sauce", name: "蚝油", amount: "1.5 大勺" },
         { id: "cooking_wine", name: "料酒", amount: "1 大勺" },
-        { id: "ginger", name: "姜丝或姜粉", amount: "少许" },
-        { id: "black_pepper", name: "黑胡椒", amount: "1 小勺" },
-        { id: "olive_oil", name: "食用油", amount: "1 大勺" }
+        { id: "honey_sugar", name: "蜂蜜", amount: "1.5 大勺" },
+        { id: "garlic", name: "蒜末或蒜粉", amount: "1 小勺" },
+        { id: "braising_pack", name: "五香粉（可选，增广式香气）", amount: "半小勺" }
       ],
       steps: [
-        "鱼柳解冻切大块，用厨房纸彻底按干水分（去腥最关键一步）。",
-        "所有调料拌匀腌制 10 分钟。",
-        "空气炸锅垫油纸（四周折起一点防漏汁），平铺鱼块，375°F (190°C) 烤 11–12 分钟至边缘微焦即可。"
+        "猪梅花肉顺纹切成约 1.5–2cm 厚的长条或厚片，用厨房纸吸干表面水分。",
+        "放入生抽、老抽、蚝油、料酒、蜂蜜、蒜末和五香粉抓匀，静置腌制 15 分钟（如果有李锦记叉烧酱，直接用 3 大勺叉烧酱 + 1 勺料酒 + 蒜末更省事）。",
+        "空气炸锅垫油纸平铺肉条（不要叠在一起），375°F (190°C) 烤 16 分钟，中途第 8 分钟翻面一次，烤至边缘焦红微亮即可出锅切片。"
       ],
-      tips: "巴沙鱼/龙利鱼水分大，一定压干再腌，烤完嫩得像豆腐且不散。",
-      reheatTip: "微波 1.5–2 分钟即可，建议第 1–2 天吃完。"
+      tips: "⚠️ 蜂蜜含糖容易焦，温度别超过 375°F (190°C)，务必垫空气炸锅纸，烤完直接扔纸零洗锅！",
+      reheatTip: "切片装盒，微波高火 1.5–2 分钟即可，放第 4 天依然柔嫩多汁。"
+    },
+    {
+      id: "af_asian_beef_meatballs",
+      name: "葱姜酱烤嫩牛肉丸",
+      subtitle: "零刀工免切肉！一碗拌匀团球进炸锅，高蛋白又多汁",
+      slot: "af_main",
+      category: "main",
+      appliance: "air_fryer",
+      proteinGroup: "beef",
+      veggieKeys: [],
+      spicy: false,
+      hasSeafood: false,
+      prepTimeMin: 8,
+      cookTimeMin: 13,
+      servings: "约 3 盒主菜量（约 15–18 颗）",
+      shelfLifeDays: 4,
+      eatPriority: "any",
+      reheatScore: 5,
+      difficulty: "零失败",
+      tags: ["免切肉", "高蛋白", "性价比之王"],
+      ingredients: [
+        { id: "ground_beef", name: "瘦牛肉末（85%–90%瘦）", en: "Lean Ground Beef (85/15 or 90/10)", amount: "450g (1 lb)", aisle: "protein", usTip: "全美超市必有且价格亲民，85/15 比 93/7 烤完更多汁不干" },
+        { id: "eggs", name: "鸡蛋", en: "Large Egg", amount: "1 个", aisle: "protein" }
+      ],
+      seasonings: [
+        { id: "soy_sauce", name: "生抽", amount: "2 大勺" },
+        { id: "oyster_sauce", name: "蚝油", amount: "1 大勺" },
+        { id: "cooking_wine", name: "料酒", amount: "1 大勺" },
+        { id: "scallion", name: "小葱（切葱花）", amount: "2 根" },
+        { id: "ginger", name: "姜末（或姜粉）", amount: "1 小勺" },
+        { id: "garlic", name: "蒜末（或蒜粉）", amount: "1 小勺" },
+        { id: "black_pepper", name: "黑胡椒", amount: "1 小勺" },
+        { id: "cornstarch", name: "玉米淀粉", amount: "1.5 大勺（锁汁嫩滑关键）" },
+        { id: "sesame_oil", name: "香油", amount: "1 小勺" }
+      ],
+      steps: [
+        "大碗里放入牛肉末、打入 1 个鸡蛋，加入全部调料和 2 大勺清水，顺着同一个方向用力搅拌 1 分钟至肉馅上劲发粘。",
+        "手上稍微沾点水或油（防粘），把肉馅团成乒乓球大小的丸子（约 15–18 颗）。",
+        "空气炸锅垫油纸，丸子留空隙平铺，380°F (195°C) 烤 12–13 分钟，中途第 6 分钟翻面或晃动一次至表面焦香即可。"
+      ],
+      tips: "加 1 个鸡蛋 + 2 勺水 + 1.5 勺玉米淀粉是牛肉丸复热不干柴的秘密！完全不用切肉，新手 8 分钟就能送进炸锅。",
+      reheatTip: "非常耐放，第 3–4 天微波高火 1.5–2 分钟依旧弹嫩爆汁。"
     },
     {
       id: "af_cumin_pork",

@@ -15,7 +15,7 @@ Keep all future recipes, timelines, and features aligned with this setup unless 
 - **Appliances:** Instant Pot, Air Fryer, Induction Cooktop (电磁炉), Microwave. *(No separate rice cooker — when a carb uses Instant Pot, the parallel timeline sequences rice/grains first, then stew/braise.)*
 - **Skill Level:** Cooking beginner — prioritize forgiving, low-oil, reheat-friendly recipes (`耐复热`), minimal knife work, and hands-off parallel cooking.
 - **Location:** United States — ingredients must be easy to buy at Costco, Trader Joe's, standard US supermarkets, or Asian groceries (H Mart / 99 Ranch).
-- **Dietary Preferences:** **Does NOT eat Brussels sprouts (不吃抱子甘蓝)**; no other general restrictions; avoid delicate leafy greens for 3–4 day reheating; schedule seafood/tofu (`eatPriority: "early"`) for Days 1–2 and stews/braises (`eatPriority: "late"`) for Days 3–4.
+- **Dietary Preferences:** **Does NOT eat Brussels sprouts (不吃抱子甘蓝) or fish (基本不吃鱼，尤其巴沙鱼/龙利鱼柳; shrimp/shellfish is fine)**; avoid delicate leafy greens for 3–4 day reheating; schedule shrimp/tofu (`eatPriority: "early"`) for Days 1–2 and stews/braises (`eatPriority: "late"`) for Days 3–4.
 
 ---
 
