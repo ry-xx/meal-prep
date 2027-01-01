@@ -60,7 +60,7 @@ window.MEAL_PREP_DATA = {
         { id: "green_beans", name: "四季豆", en: "Green Beans" },
         { id: "snow_peas", name: "荷兰豆", en: "Snow Peas" },
         { id: "zucchini", name: "西葫芦", en: "Zucchini" },
-        { id: "brussels_asparagus", name: "抱子甘蓝 / 芦笋", en: "Brussels / Asparagus" },
+        { id: "brussels_asparagus", name: "芦笋", en: "Asparagus" },
         { id: "cherry_tomato", name: "圣女果", en: "Cherry Tomatoes" },
         { id: "mini_cucumber", name: "水果黄瓜", en: "Persian Cucumbers" },
         { id: "corn", name: "甜玉米 / 玉米粒", en: "Sweet Corn" },
@@ -1042,39 +1042,39 @@ window.MEAL_PREP_DATA = {
     },
     {
       id: "af_brussels_asparagus",
-      name: "空气炸锅蒜香烤抱子甘蓝 / 芦笋",
-      subtitle: "美国超市最便宜新鲜的超级蔬菜，烤焦边巨好吃",
+      name: "空气炸锅蒜香黑椒烤芦笋",
+      subtitle: "美国超市全年便宜又嫩的宝藏绿菜，8 分钟脆嫩鲜甜",
       slot: "af_cold_veg",
       category: "veg",
       appliance: "air_fryer",
       proteinGroup: "none",
-      veggieKeys: ["brussels_asparagus"],
+      veggieKeys: ["asparagus"],
       spicy: false,
       hasSeafood: false,
-      prepTimeMin: 5,
-      cookTimeMin: 12,
+      prepTimeMin: 4,
+      cookTimeMin: 8,
       servings: "约 3 盒蔬菜量",
-      shelfLifeDays: 4,
-      eatPriority: "any",
-      reheatScore: 5,
+      shelfLifeDays: 3,
+      eatPriority: "early",
+      reheatScore: 4,
       difficulty: "零失败",
-      tags: ["美超必买", "抗氧化", "焦香清甜"],
+      tags: ["美超必买", "8分钟出锅", "脆嫩低卡"],
       ingredients: [
-        { id: "brussels_asparagus", name: "抱子甘蓝（或芦笋）", en: "Brussels Sprouts or Asparagus", amount: "450g (1 lb)", aisle: "produce", usTip: "Costco / Trader Joe's 袋装抱子甘蓝超便宜且极其耐放" }
+        { id: "brussels_asparagus", name: "鲜芦笋", en: "Fresh Asparagus", amount: "450g (1 lb / 约 1 大把)", aisle: "produce", usTip: "选茎部饱满、中等粗细的比极细的更耐复热；Costco / Trader Joe's 都很便宜" }
       ],
       seasonings: [
-        { id: "olive_oil", name: "橄榄油", amount: "1.5 大勺" },
-        { id: "garlic", name: "蒜粉", amount: "半小勺" },
-        { id: "black_pepper", name: "黑胡椒", amount: "半小勺" },
+        { id: "olive_oil", name: "橄榄油", amount: "1 大勺" },
+        { id: "garlic", name: "蒜粉或蒜末", amount: "半小勺" },
+        { id: "black_pepper", name: "现磨黑胡椒", amount: "半小勺" },
         { id: "soy_sauce", name: "生抽（出锅轻淋提鲜，可选）", amount: "1 小勺" }
       ],
       steps: [
-        "抱子甘蓝切去老根再对半切开（如用芦笋，折掉底部老茎切段）。",
-        "拌入橄榄油、蒜粉、黑胡椒和半小勺盐抓匀。",
-        "空气炸锅 380°F (195°C)：抱子甘蓝烤 12–14 分钟（切面朝下更香），芦笋只需烤 7–8 分钟，中途晃动一次。"
+        "芦笋洗净擦干，用手轻弯底部会自动在嫩老交界处折断（去掉最下面 2–3cm 老根），其余切成 5–6cm 长段。",
+        "大碗里拌入橄榄油、蒜粉、黑胡椒和半小勺盐抓匀。",
+        "空气炸锅 380°F (195°C) 烤 7–8 分钟（偏粗的芦笋可加到 9 分钟），中途晃动一次，出锅可轻淋 1 小勺生抽提鲜。"
       ],
-      tips: "抱子甘蓝烤到外层叶片微微焦脆时苦味全消、反而清甜！比水煮好吃 100 倍。",
-      reheatTip: "非常耐放，第 4 天微波 2 分钟口感依然扎实。"
+      tips: "芦笋不要烤太久，保持微微脆感就出锅，这样放冰箱第 2–3 天微波复热后口感依然清脆不软烂！",
+      reheatTip: "随主菜微波 1.5–2 分钟即可，建议安排在前 2–3 天吃完口感最佳。"
     },
     {
       id: "af_zucchini_corn",

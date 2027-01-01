@@ -1,4 +1,4 @@
-const CACHE_NAME = "meal-prep-kitchen-v2";
+const CACHE_NAME = "meal-prep-kitchen-v3";
 const APP_ASSETS = [
   "./",
   "./index.html",
