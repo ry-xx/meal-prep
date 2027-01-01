@@ -45,10 +45,10 @@ Keep all future recipes, timelines, and features aligned with this setup unless 
 
 | File | Responsibility |
 | :--- | :--- |
-| `index.html` | Page layout, 3 views (`#view-generator`, `#view-recipes`, `#view-notes`), 3 modals (`#recipe-modal`, `#sync-modal`, `#backup-modal`), PWA `<head>` tags. |
+| `index.html` | Page layout, 3 views (`#view-generator`, `#view-recipes`, `#view-notes`), dialogs (`#recipe-modal`, `#picker-modal`, `#onhand-modal`, `#sync-modal`, `#backup-modal`), full-screen `#cook-modal`, `#timer-dock`, PWA `<head>` tags. |
 | `styles.css` | Warm culinary editorial design system (CSS custom properties in `:root`), responsive grids, badge styles, modal & sync UI styles. |
 | `recipes.js` | Exposes `window.MEAL_PREP_DATA`: `appliances`, `slots`, `aisleLabels`, `ingredientGroups`, `seasoningCatalog`, and `recipes` (30 curated dishes). |
-| `app.js` | Single IIFE containing state, Balanced Combo Generator, US Grocery List aggregator, Dynamic 2-Hour Parallel Timeline, Multi-Facet Filter Engine, Per-Recipe Notes/Cook-Log system, JSON Backup/Import, and GitHub Private Gist auto-sync + merge engine. |
+| `app.js` | Single IIFE containing state, dialog layers, Balanced Combo Generator (weighted by ratings / recent cooking / on-hand ingredients) with undo, US Grocery List aggregator, parallel schedule simulation, cook mode & kitchen timers, Multi-Facet Filter Engine, Per-Recipe Notes/Cook-Log system, JSON Backup/Import, and GitHub Private Gist auto-sync + merge engine. |
 | `manifest.json` | PWA web app manifest (`display: standalone`, icons, theme color `#c6532c`). |
 | `sw.js` | Offline Service Worker (Network-First for app shell, pass-through for GitHub API). |
 | `icon.svg`, `icon-192.png`, `icon-512.png` | Custom bento app icons (`icon-192.png` is also used for iOS `apple-touch-icon`). |
@@ -76,7 +76,11 @@ Each entry in `window.MEAL_PREP_DATA.recipes` follows:
   spicy: false,
   hasSeafood: false,
   prepTimeMin: 12,
-  cookTimeMin: 35,
+  cookTimeMin: 35,                 // Instant Pot mains: pressure + release, WITHOUT heat-up (the scheduler adds 8 min).
+                                   // Instant Pot rice: everything included.
+  marinateMin: 15,                 // Optional, air-fryer mains: unattended marinating after prep
+  stovePrep: { label: "牛肉冷水下锅焯水", min: 10 }, // Optional, Instant Pot mains: blanching / boiling eggs on the induction cooktop first
+  soak: { label: "干腐竹掰段，温水泡软", min: 20 },   // Optional, Instant Pot mains: soaking before cooking
   servings: "约 3 盒主菜量",
   shelfLifeDays: 4,
   eatPriority: "late",             // "early" (Days 1-2) | "late" (Days 3-4) | "any"
@@ -88,7 +92,7 @@ Each entry in `window.MEAL_PREP_DATA.recipes` follows:
       id: "beef_chuck",            // MUST exist in ingredientGroups[*].items
       name: "牛腩 / 牛肩肉块",
       en: "Beef Chuck Roast / Stew Meat", // Required US grocery English name
-      amount: "500g (约 1.1 lb)",
+      amount: "500g (约 1.1 lb)",  // Must start with a number (or 半) + g / ml / 个 / 根 / 包 / 袋 / 罐 / 盒 / 量杯, so the shopping list can add it up
       aisle: "protein",            // "protein" | "produce" | "tofu_grain" | "pantry"
       usTip: "..."                 // Optional US supermarket tip
     }
@@ -110,27 +114,45 @@ Each entry in `window.MEAL_PREP_DATA.recipes` follows:
 - Every `ingredient.id` in every recipe MUST be registered in `ingredientGroups[*].items` with a concise, complete English label (`en`).
 - Every `seasoning.id` in every recipe MUST be registered in `seasoningCatalog`.
 - Every `appliance` and `slot` MUST match keys in `DATA.appliances` and `DATA.slots`.
+- Every raw meat / seafood item in `ingredientGroups` MUST have `rawFridgeDays` (USDA low end: poultry, ground meat, stew meat, seafood = 2; whole cuts = 3). Week mode tells the user to freeze anything below 3 that is meant for the Wednesday batch.
+- Pantry-stable dry ingredients that should be toggleable as `家里常备` belong in `DRY_GOODS` in `app.js` (currently `white_rice`, `quinoa`, `brown_rice`, `yuba`).
+
+**Schedule (`buildTasks()` / `simulateTasks()`):** the timeline and the "约 N 分钟" label both come from one simulation of one cook plus four appliances. Never hard-code times in the timeline; change recipe data or task rules instead. All current combos finish within 120 minutes.
 
 ### 4.2 Persistence & GitHub Private Gist Sync (`app.js`)
 
 **`localStorage` keys (`STORAGE_KEYS`):**
-- `mealprep_us_notes_v1` — `{ [recipeId]: { text, rating, tags, logs: [{ id, date, text }], deleted, updatedAt } }`
+- `mealprep_us_notes_v1` — `{ [recipeId]: { text, textAt, rating, ratingAt, tags, tagsAt, logs: [{ id, date, text }], deletedLogs: { [logId]: deletedAt }, deleted, updatedAt } }` *(older notes may lack the `*At` / `deletedLogs` fields; always read through `normalizeNote()`, which falls back to `updatedAt`)*
 - `mealprep_us_saved_combos_v1` — `[{ id, createdAt, updatedAt, deleted, mode, label, batches }]`
-- `mealprep_us_checked_shop_v1` — `{ items: { [aisle:id]: true }, updatedAt }`
-- `mealprep_us_last_combo_v1` — `{ mode, prefs, batches, updatedAt }`
+- `mealprep_us_checked_shop_v1` — 已买: `{ items: { [aisle:id]: [recipeIds it was bought for] }, updatedAt }`. An item counts as bought only while every dish that needs it is in that list, so new combos never inherit old ticks. Legacy `true` values are converted by `upgradeOldChecks()`.
+- `mealprep_us_pantry_v1` — 家里常备: `{ [id]: { on, at } }`, survives new combos
+- `mealprep_us_on_hand_v1` — 冰箱里要先用掉的: `{ [ingredientId]: { on, at } }`
+- `mealprep_us_last_combo_v1` — `{ mode, prefs, batches, locks, updatedAt }`
 - `mealprep_us_sync_cfg_v1` — `{ token, gistId, username, lastSyncedAt }` *(device-local only, never uploaded)*
+- `mealprep_us_undo_v1`, `mealprep_us_timeline_v1`, `mealprep_us_timers_v1`, `mealprep_us_ui_v1` — undo stack (last 10), timeline ticks, running timers, last phone tab *(device-local only, never uploaded)*
 
 **Private Gist Sync (`meal-prep-sync-data.json`):**
 - Stored in a **Secret (`public: false`)** GitHub Gist auto-discovered by filename `meal-prep-sync-data.json`.
-- **Conflict-safe merge (`mergeSyncPayloads(local, remote)`):**
-  - Notes merge per `recipeId` by `updatedAt`; deletions use tombstones (`deleted: true`) so deletes propagate across devices instead of resurrecting.
+- **Conflict-safe merge (`mergeSyncPayloads(local, remote, { lastSyncedAt })`):**
+  - Notes merge **per field, never as a whole object** (`mergeNote()`): `text` / `rating` / `tags` each use their own `*At` timestamp (newer wins); `logs` are a union by `log.id` minus `deletedLogs`; `deleted` is derived from the merged note being empty.
+  - If both devices changed the same note's `text` since this device's `lastSyncedAt` (or it has never synced), both versions are kept, separated by `—— 另一台设备上的版本 ——`.
+  - `updateRecipeNote()` must stay a no-op when nothing changed. Bumping timestamps on focus/blur lets an empty or stale note overwrite a real one.
+  - Syncing never rebuilds an open recipe modal (`refreshModalNoteUI()` + `renderModalActions()` update in place), and a merge is postponed while the user is typing in the note textarea.
+  - `pantry` and `onHand` merge per id by `at` (`mergeFlags()`).
   - Saved combos merge per `combo.id` by `updatedAt`, also using tombstones.
   - `lastCombo` and `checkedShop` use newer `updatedAt` wins. Fresh-device boot combos intentionally use `updatedAt: ""` (`markTimestamp: false`) so real synced combos from another device win on first connection.
   - Sync always runs **pull → merge → conditional PATCH** (no unnecessary `PATCH` when remote already matches merged state).
+- **Backup import** only fills gaps: it never overwrites existing text/rating/tags, and it can restore notes, logs and combos that were deleted after the backup was made.
 - If you add a new user-persisted feature that should sync across Phone and PC:
   1. Include it in `buildLocalSyncPayload()`, `mergeSyncPayloads()`, and `applyMergedSyncPayload()` in `app.js`.
   2. Default gracefully when syncing with an older remote JSON that does not yet have the new field.
   3. Call `scheduleAutoSync()` after local mutations.
+
+### 4.3 UI Conventions
+
+- **Dialogs** open with `openLayer(id)` and close with `closeLayers()`. Each one is a browser-history entry, so the phone's back button closes the top dialog. Never toggle a dialog's `hidden` class directly; to act after closing, pass a callback to `closeLayers(n, then)`. `openLayer()` ignores duplicate open calls and `closeLayers()` ignores re-entrant calls while `history.go()` is in flight.
+- **Combo changes** call `rememberCombo()` first and `commitCombo()` after, so every change can be undone. Changing a preference replaces only conflicting, unlocked dishes; switching 单次 / 整周 keeps the first batch.
+- **Phone layout (≤ 640px):** navigation is a fixed bottom bar, and the home view is split into 搭配 / 采购 / 时间轴 through `#view-generator[data-pane]`. Keep `backdrop-filter: none` on `.site-header` under `≤ 640px` (otherwise `backdrop-filter` traps the fixed bottom `.main-nav` inside the top header), and avoid `transition: all` on responsive nav/buttons so crossing the 640px breakpoint does not animate layout properties. Use `.wide-only` for text that phones should drop. Touch targets are at least 40px, text inputs at least 16px (smaller ones make iOS zoom).
 
 ---
 
@@ -152,7 +174,13 @@ vm.runInContext(fs.readFileSync('recipes.js', 'utf8'), ctx);
 const D = ctx.window.MEAL_PREP_DATA;
 const ingIds = new Set(D.ingredientGroups.flatMap(g => g.items.map(i => i.id)));
 const seaIds = new Set(D.seasoningCatalog.map(s => s.id));
+const amtRe = /^(半|\d+(?:\.\d+)?)(?:\s*[–-]\s*(\d+(?:\.\d+)?))?\s*(量杯|g|ml|个|根|包|袋|罐|盒)/;
 const ids = new Set(), errs = [];
+for (const item of D.ingredientGroups[0].items) {
+  if (item.id !== 'eggs' && typeof item.rawFridgeDays !== 'number') {
+    errs.push('Missing rawFridgeDays on protein: ' + item.id);
+  }
+}
 for (const r of D.recipes) {
   if (ids.has(r.id)) errs.push('Duplicate recipe id: ' + r.id);
   ids.add(r.id);
@@ -161,6 +189,7 @@ for (const r of D.recipes) {
   for (const i of r.ingredients) {
     if (!ingIds.has(i.id)) errs.push('Missing ingredient catalog id: ' + i.id + ' (' + r.id + ')');
     if (!i.en || !i.en.trim()) errs.push('Missing English name: ' + i.id + ' (' + r.id + ')');
+    if (!amtRe.test(i.amount.trim())) errs.push('Unparseable amount: ' + i.amount + ' (' + r.id + ':' + i.id + ')');
   }
   for (const s of r.seasonings) {
     if (!seaIds.has(s.id)) errs.push('Missing seasoning catalog id: ' + s.id + ' (' + r.id + ')');
@@ -177,7 +206,8 @@ python -m http.server 18423 --bind 127.0.0.1
 ```
 Then open `http://127.0.0.1:18423/index.html` (avoid port `8765` on this machine, as AnkiConnect may occupy it) and verify:
 - Zero browser console or network errors.
-- Random combo generator (Single & Week mode, lock/swap, shopping list, parallel timeline).
+- Random combo generator (Single & Week mode, lock/pick/swap/undo, on-hand ingredients, shopping list, parallel timeline).
+- Cook mode: step navigation, two timers at once, back button, rating and log on the last page.
 - Ingredient & seasoning filters (AND/OR mode + Chinese/English search).
 - Recipe modal, notes persistence across reload, and mobile viewport layout.
 - If `mergeSyncPayloads` was modified, test `window.__MEAL_PREP_SYNC_MERGE__` for cross-device merge and tombstone behavior.
@@ -186,6 +216,6 @@ Then open `http://127.0.0.1:18423/index.html` (avoid port `8765` on this machine
 
 ## 6. Deployment to GitHub Pages
 
-- Pushing to `ry-xx/meal-prep` (`main` branch) automatically triggers the `pages-build-deployment` workflow and updates https://ry-xx.github.io/meal-prep/ within ~30–60 seconds.
+- The workspace is a Git checkout tracking `origin/main` (`https://github.com/ry-xx/meal-prep.git`). Pushing to `main` automatically triggers the `pages-build-deployment` workflow and updates https://ry-xx.github.io/meal-prep/ within ~30–60 seconds.
 - Verify live deployment via `gh api repos/ry-xx/meal-prep/pages --jq .status` (expects `"built"`) or `curl -sI https://ry-xx.github.io/meal-prep/`.
 - Remember to update `README.md` or `AGENTS.md` if you add major new features, views, or storage keys.

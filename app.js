@@ -4,6 +4,7 @@
   const DATA = window.MEAL_PREP_DATA;
   const RECIPES = DATA.recipes;
   const RECIPE_MAP = Object.fromEntries(RECIPES.map((r) => [r.id, r]));
+  const INGREDIENT_MAP = Object.fromEntries(DATA.ingredientGroups.flatMap((g) => g.items.map((i) => [i.id, i])));
   const SEASONING_MAP = Object.fromEntries(DATA.seasoningCatalog.map((s) => [s.id, s]));
 
   const STORAGE_KEYS = {
@@ -11,7 +12,14 @@
     savedCombos: "mealprep_us_saved_combos_v1",
     checkedShop: "mealprep_us_checked_shop_v1",
     lastCombo: "mealprep_us_last_combo_v1",
-    syncCfg: "mealprep_us_sync_cfg_v1"
+    pantry: "mealprep_us_pantry_v1",
+    onHand: "mealprep_us_on_hand_v1",
+    syncCfg: "mealprep_us_sync_cfg_v1",
+    // Device-local, never synced
+    undo: "mealprep_us_undo_v1",
+    timeline: "mealprep_us_timeline_v1",
+    timers: "mealprep_us_timers_v1",
+    ui: "mealprep_us_ui_v1"
   };
 
   const GIST_FILENAME = "meal-prep-sync-data.json";
@@ -69,11 +77,6 @@
     return `${y}-${m}-${day}`;
   }
 
-  function pickRandom(arr) {
-    if (!arr.length) return null;
-    return arr[Math.floor(Math.random() * arr.length)];
-  }
-
   function formatTimeShort(iso) {
     if (!iso) return "";
     const d = new Date(iso);
@@ -118,8 +121,10 @@
     batches: [], // Array of { title, subtitle, slots: { ip_main: id, ... } }
     lastComboUpdatedAt: "",
     locks: {}, // { "0:ip_main": true }
-    checkedShop: initialCheckedShop.items,
+    checkedShop: initialCheckedShop.items, // 已买: { "aisle:id": [recipeIds it was bought for] }
     checkedShopUpdatedAt: initialCheckedShop.updatedAt,
+    pantry: loadJSON(STORAGE_KEYS.pantry, {}), // 家里常备: { [id]: { on, at } }, survives new combos
+    onHand: loadJSON(STORAGE_KEYS.onHand, {}), // 冰箱里要优先用掉的: { [id]: { on, at } }
 
     // Filters
     filters: {
@@ -131,7 +136,7 @@
       seasonings: new Set(),
       matchMode: "and", // "and" | "or"
       activeFacet: "ingredients",
-      facetOpen: true
+      facetOpen: !window.matchMedia("(max-width: 640px)").matches
     },
 
     // Notes & Saved Combos
@@ -154,7 +159,9 @@
     },
 
     // Active modal recipe
-    modalRecipeId: null
+    modalRecipeId: null,
+    // Cook mode: { recipeId, page } while open; page 0 = ingredients, last page = rating
+    cook: null
   };
 
   // =========================================================================
@@ -206,39 +213,88 @@
     scheduleAutoSync();
   }
 
-  function updateRecipeNote(recipeId, patch) {
-    const prev = getRecipeNote(recipeId);
-    const now = new Date().toISOString();
-    const merged = {
-      text: patch.text !== undefined ? patch.text : prev.text,
-      rating: patch.rating !== undefined ? patch.rating : prev.rating,
-      tags: patch.tags !== undefined ? patch.tags : prev.tags,
-      logs: patch.logs !== undefined ? patch.logs : prev.logs
+  const NOTE_FIELDS = ["text", "rating", "tags"];
+
+  function isEmptyNote(n) {
+    return !(n.text || "").trim() && !n.rating && !n.tags.length && !n.logs.length;
+  }
+
+  // Older notes only have updatedAt, so it stands in for every field's timestamp
+  function normalizeNote(n) {
+    const src = n || {};
+    const at = src.updatedAt || "";
+    return {
+      text: src.text || "",
+      textAt: src.textAt ?? at,
+      rating: Number(src.rating || 0),
+      ratingAt: src.ratingAt ?? at,
+      tags: Array.isArray(src.tags) ? src.tags : [],
+      tagsAt: src.tagsAt ?? at,
+      logs: Array.isArray(src.logs) ? src.logs : [],
+      deletedLogs: src.deletedLogs || {},
+      deleted: Boolean(src.deleted),
+      updatedAt: at
     };
-    const isEmpty = !merged.text.trim() && !merged.rating && merged.tags.length === 0 && merged.logs.length === 0;
-    if (isEmpty) {
-      if (state.syncCfg.token || state.notes[recipeId]) {
-        state.notes[recipeId] = {
-          text: "",
-          rating: 0,
-          tags: [],
-          logs: [],
-          deleted: true,
-          updatedAt: now
-        };
-      } else {
-        delete state.notes[recipeId];
-      }
-    } else {
-      state.notes[recipeId] = {
-        ...merged,
-        deleted: false,
-        updatedAt: now
-      };
+  }
+
+  function updateRecipeNote(recipeId, patch) {
+    const next = normalizeNote(state.notes[recipeId]);
+    const now = new Date().toISOString();
+    let changed = false;
+    NOTE_FIELDS.forEach((f) => {
+      if (patch[f] === undefined || JSON.stringify(patch[f]) === JSON.stringify(next[f])) return;
+      next[f] = patch[f];
+      next[`${f}At`] = now;
+      changed = true;
+    });
+    if (patch.logs !== undefined && JSON.stringify(patch.logs) !== JSON.stringify(next.logs)) {
+      const kept = new Set(patch.logs.map((l) => l.id));
+      next.deletedLogs = { ...next.deletedLogs };
+      next.logs.forEach((l) => {
+        if (!kept.has(l.id)) next.deletedLogs[l.id] = now;
+      });
+      next.logs = patch.logs;
+      changed = true;
     }
+    if (!changed) return false;
+    next.deleted = isEmptyNote(next);
+    next.updatedAt = now;
+    state.notes[recipeId] = next;
     saveJSON(STORAGE_KEYS.notes, state.notes);
     updateNotesNavCount();
     scheduleAutoSync();
+    return true;
+  }
+
+  function mergeNote(a, b, lastSyncedAt) {
+    const l = normalizeNote(a);
+    const r = normalizeNote(b);
+    const out = {};
+    NOTE_FIELDS.forEach((f) => {
+      const win = toTs(r[`${f}At`]) > toTs(l[`${f}At`]) ? r : l;
+      out[f] = win[f];
+      out[`${f}At`] = win[`${f}At`];
+    });
+    // Both devices wrote different text since this device last synced (or it never has): keep both
+    const since = toTs(lastSyncedAt);
+    const bothEdited = !since || (toTs(l.textAt) > since && toTs(r.textAt) > since);
+    const overlaps = l.text.includes(r.text.trim()) || r.text.includes(l.text.trim());
+    if (bothEdited && !overlaps) {
+      const [newer, older] = toTs(r.textAt) > toTs(l.textAt) ? [r, l] : [l, r];
+      out.text = `${newer.text}\n\n—— 另一台设备上的版本 ——\n${older.text}`;
+      out.textAt = new Date(toTs(newer.textAt) + 1).toISOString();
+    }
+    out.deletedLogs = { ...l.deletedLogs, ...r.deletedLogs };
+    const logs = new Map();
+    [...r.logs, ...l.logs].forEach((x) => {
+      if (x && x.id && !out.deletedLogs[x.id]) logs.set(x.id, x);
+    });
+    out.logs = [...logs.values()].sort((x, y) =>
+      `${y.date}|${y.id}`.localeCompare(`${x.date}|${x.id}`)
+    );
+    out.deleted = isEmptyNote(out);
+    out.updatedAt = [l.updatedAt, r.updatedAt, out.textAt].sort((x, y) => toTs(y) - toTs(x))[0];
+    return out;
   }
 
   function countNotedRecipes() {
@@ -255,18 +311,147 @@
   // Toast
   // =========================================================================
   let toastTimer = null;
-  function showToast(msg) {
+  function showToast(msg, action = null) {
     const el = document.getElementById("toast");
     if (!el) return;
     el.textContent = msg;
+    if (action) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "toast-action";
+      btn.textContent = action.label;
+      btn.addEventListener("click", () => {
+        el.classList.add("hidden");
+        action.onClick();
+      });
+      el.append(btn);
+    }
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 2400);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), action ? 7000 : 2400);
+  }
+
+  // =========================================================================
+  // Layers: every dialog is one browser-history entry, so the phone's back button closes it
+  // =========================================================================
+  const layers = []; // [{ id, onClose, opener }], topmost last
+  let afterClose = null;
+  let closingLayers = false;
+
+  function openLayer(id, { onClose, focus } = {}) {
+    const el = document.getElementById(id);
+    if (!el || closingLayers || layers.some((l) => l.id === id)) return;
+    layers.push({ id, onClose, opener: document.activeElement });
+    el.style.zIndex = String(100 + layers.length);
+    el.classList.remove("hidden");
+    document.body.style.overflow = "hidden";
+    history.pushState({ layer: layers.length }, "");
+    (focus || el.querySelector(".modal-close"))?.focus({ preventScroll: true });
+  }
+
+  function hideTopLayer() {
+    const top = layers.pop();
+    const el = document.getElementById(top.id);
+    top.onClose?.();
+    el.classList.add("hidden");
+    if (!layers.length) document.body.style.overflow = "";
+    if (top.opener?.isConnected) top.opener.focus({ preventScroll: true });
+  }
+
+  // Closing goes through history so the back button and the ✕ button share one path
+  function closeLayers(count = 1, then = null) {
+    if (closingLayers) return;
+    const n = Math.min(count, layers.length);
+    if (!n) {
+      then?.();
+      return;
+    }
+    closingLayers = true;
+    afterClose = then;
+    history.go(-n);
+  }
+
+  function initLayers() {
+    // A reload forgets the open dialogs; make the current entry match
+    history.replaceState({ layer: 0 }, "");
+    window.addEventListener("popstate", (e) => {
+      const target = e.state?.layer || 0;
+      closingLayers = false;
+      while (layers.length > target) hideTopLayer();
+      const then = afterClose;
+      afterClose = null;
+      then?.();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (!layers.length) return;
+      if (e.key === "Escape") {
+        closeLayers();
+        return;
+      }
+      if (e.key !== "Tab") return;
+      // Keep keyboard focus inside the open dialog
+      const el = document.getElementById(layers[layers.length - 1].id);
+      const items = [...el.querySelectorAll("button, a[href], input, textarea, summary, [tabindex='0']")].filter(
+        (n) => !n.disabled && n.offsetParent !== null
+      );
+      if (!items.length) return;
+      const first = items[0];
+      const last = items[items.length - 1];
+      if (!el.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    });
   }
 
   // =========================================================================
   // Balanced Combo Generator Engine
   // =========================================================================
+
+  // Multiplier on the chance of being picked, indexed by star rating (0 = not rated yet)
+  const RATING_WEIGHT = [1, 0.1, 0.35, 1, 2, 3];
+  const FAVOURITE_TAGS = ["非常好吃会复做", "家里常备菜"];
+
+  function daysSinceCooked(recipeId) {
+    const days = getRecipeNote(recipeId).logs
+      .map((l) => Date.parse(`${l.date}T00:00:00`))
+      .filter((t) => !Number.isNaN(t));
+    if (!days.length) return null;
+    const today = Date.parse(`${getTodayDateStr()}T00:00:00`);
+    return Math.max(0, Math.round((today - Math.max(...days)) / 86400000));
+  }
+
+  function onHandHits(recipe) {
+    return recipe.ingredients.filter((i) => state.onHand[i.id]?.on).map((i) => i.id);
+  }
+
+  function recipeWeight(recipe) {
+    const note = getRecipeNote(recipe.id);
+    let w = RATING_WEIGHT[note.rating] || 1;
+    if (note.tags.some((t) => FAVOURITE_TAGS.includes(t))) w *= 1.5;
+    const days = daysSinceCooked(recipe.id);
+    if (days !== null && days <= 7) w *= 0.15;
+    else if (days !== null && days <= 14) w *= 0.5;
+    return w * (1 + 4 * onHandHits(recipe).length);
+  }
+
+  function pickWeighted(recipes) {
+    if (!recipes.length) return null;
+    const weights = recipes.map(recipeWeight);
+    let roll = Math.random() * weights.reduce((a, b) => a + b, 0);
+    for (let i = 0; i < recipes.length; i++) {
+      roll -= weights[i];
+      if (roll < 0) return recipes[i];
+    }
+    return recipes[recipes.length - 1];
+  }
+
   function getEligibleForSlot(slotId, excludeRecipeIds = new Set()) {
     let pool = RECIPES.filter((r) => r.slot === slotId && !excludeRecipeIds.has(r.id));
     if (state.prefs.noSeafood) {
@@ -282,37 +467,35 @@
     return pool;
   }
 
-  function chooseRecipeForSlot(slotId, currentSlots, crossBatchIds) {
-    const usedIds = new Set(crossBatchIds);
-    Object.values(currentSlots).forEach((id) => {
-      if (id) usedIds.add(id);
+  // Which proteins / vegetables a candidate would repeat from the other dishes in the same batch
+  function findClashes(recipe, slots) {
+    const clash = { protein: false, veggie: false };
+    Object.entries(slots).forEach(([slotId, id]) => {
+      const other = RECIPE_MAP[id];
+      if (!other || slotId === recipe.slot) return;
+      if (recipe.proteinGroup !== "none" && recipe.proteinGroup === other.proteinGroup) clash.protein = true;
+      if ((recipe.veggieKeys || []).some((v) => (other.veggieKeys || []).includes(v))) clash.veggie = true;
     });
+    return clash;
+  }
+
+  function chooseRecipeForSlot(slotId, currentSlots, crossBatchIds) {
+    const usedIds = new Set([...crossBatchIds, ...Object.values(currentSlots).filter(Boolean)]);
 
     let candidates = getEligibleForSlot(slotId, usedIds);
     if (!candidates.length) {
       candidates = getEligibleForSlot(slotId, new Set());
     }
 
-    // Collect existing protein groups & veggie keys in this batch
-    const usedProteins = new Set();
-    const usedVeggies = new Set();
-    Object.entries(currentSlots).forEach(([s, id]) => {
-      if (!id || s === slotId) return;
-      const r = RECIPE_MAP[id];
-      if (!r) return;
-      if (r.proteinGroup && r.proteinGroup !== "none") usedProteins.add(r.proteinGroup);
-      (r.veggieKeys || []).forEach((v) => usedVeggies.add(v));
-    });
-
     // Preference 1: avoid duplicate protein group for main dishes
     if (slotId === "ip_main" || slotId === "af_main") {
-      const noDupProtein = candidates.filter((r) => !usedProteins.has(r.proteinGroup));
+      const noDupProtein = candidates.filter((r) => !findClashes(r, currentSlots).protein);
       if (noDupProtein.length) candidates = noDupProtein;
     }
 
     // Preference 2: avoid duplicate vegetables
     if (slotId === "ind_veg" || slotId === "af_cold_veg") {
-      const noDupVeg = candidates.filter((r) => !(r.veggieKeys || []).some((v) => usedVeggies.has(v)));
+      const noDupVeg = candidates.filter((r) => !findClashes(r, currentSlots).veggie);
       if (noDupVeg.length) candidates = noDupVeg;
     }
 
@@ -322,61 +505,46 @@
         const cold = candidates.filter((r) => r.appliance === "microwave_cold");
         if (cold.length && Math.random() < 0.75) candidates = cold;
       }
-      if (slotId === "carb") {
-        const nonIp = candidates.filter((r) => r.appliance !== "instant_pot");
-        if (nonIp.length) candidates = nonIp;
-      }
-      if (slotId === "ip_main") {
-        const faster = candidates.filter((r) => r.cookTimeMin <= 25);
-        if (faster.length) candidates = faster;
-      }
+      const quick = candidates.filter((r) => !isSlowDish(r));
+      if (quick.length) candidates = quick;
     }
 
-    return pickRandom(candidates);
+    // Ratings, recent cooking and on-hand ingredients only tilt the odds from here
+    return pickWeighted(candidates);
   }
 
-  function generateBatches({ markTimestamp = true } = {}) {
-    const targetCount = state.mode === "week" ? 2 : 1;
-    const prevBatches = state.batches;
-    const newBatches = [];
-    const crossBatchIds = new Set();
+  // Dishes lazy mode avoids: rice that blocks the Instant Pot, and long braises
+  function isSlowDish(r) {
+    if (r.slot === "carb") return r.appliance === "instant_pot";
+    return r.slot === "ip_main" && r.cookTimeMin > 25;
+  }
 
-    // First collect all locked IDs across batches so unlocked slots don't clash with them
-    for (let b = 0; b < targetCount; b++) {
-      const prev = prevBatches[b];
-      if (!prev) continue;
-      SLOT_ORDER.forEach((slotId) => {
-        if (state.locks[`${b}:${slotId}`] && prev.slots[slotId]) {
-          crossBatchIds.add(prev.slots[slotId]);
-        }
-      });
+  function makeBatch(index, count, slots) {
+    if (count === 1) {
+      return {
+        title: "本次备餐搭配（3–4 天 · 5–6 盒）",
+        subtitle: "2 道主菜 + 2 道耐放蔬菜 + 1 种主食，交叉装盒不重样",
+        slots
+      };
     }
-
-    for (let b = 0; b < targetCount; b++) {
-      const title =
-        targetCount === 1
-          ? "本次备餐搭配（3–4 天 · 5–6 盒）"
-          : b === 0
-          ? "第一批 · 周日晚上备餐（周一～周三 · 5–6 盒）"
-          : "第二批 · 周三晚上备餐（周四～周六/日 · 5–6 盒）";
-      const subtitle =
-        targetCount === 1
-          ? "2 道主菜 + 2 道耐放蔬菜 + 1 种主食，交叉装盒不重样"
-          : b === 0
-          ? "上半周组合：周日一次搞定 3 天午餐/晚餐"
-          : "下半周组合：与周日完全换口味，不重样不吃腻";
-
-      const slots = {};
-      const prev = prevBatches[b];
-
-      // Preserve locked slots first
-      SLOT_ORDER.forEach((slotId) => {
-        if (state.locks[`${b}:${slotId}`] && prev?.slots?.[slotId]) {
-          slots[slotId] = prev.slots[slotId];
+    return index === 0
+      ? {
+          title: "第一批 · 周日晚上备餐（周一～周三 · 5–6 盒）",
+          subtitle: "上半周组合：周日一次搞定 3 天午餐/晚餐",
+          slots
         }
-      });
+      : {
+          title: "第二批 · 周三晚上备餐（周四～周六/日 · 5–6 盒）",
+          subtitle: "下半周组合：与周日完全换口味，不重样不吃腻",
+          slots
+        };
+  }
 
-      // Fill unlocked slots in smart order
+  // keep[b] holds the slots of batch b that must stay as they are
+  function buildBatches(count, keep) {
+    const crossBatchIds = new Set(keep.flatMap((slots) => Object.values(slots || {})));
+    return Array.from({ length: count }, (_, b) => {
+      const slots = { ...(keep[b] || {}) };
       SLOT_ORDER.forEach((slotId) => {
         if (slots[slotId]) return;
         const chosen = chooseRecipeForSlot(slotId, slots, crossBatchIds);
@@ -385,39 +553,157 @@
           crossBatchIds.add(chosen.id);
         }
       });
+      return makeBatch(b, count, slots);
+    });
+  }
 
-      newBatches.push({ title, subtitle, slots });
+  function batchRecipes(batch) {
+    return SLOT_ORDER.map((s) => RECIPE_MAP[batch.slots[s]]).filter(Boolean);
+  }
+
+  function getOnHandIds() {
+    return Object.keys(state.onHand).filter((id) => state.onHand[id].on && INGREDIENT_MAP[id]);
+  }
+
+  function splitOnHandByUse(batches) {
+    const used = new Set(batches.flatMap(batchRecipes).flatMap((r) => r.ingredients.map((i) => i.id)));
+    const ids = getOnHandIds();
+    return { used: ids.filter((id) => used.has(id)), unused: ids.filter((id) => !used.has(id)) };
+  }
+
+  // With ingredients to use up, roll many combos and keep the one that uses the most of them
+  function rollBatches(count, keep) {
+    if (!getOnHandIds().length) return buildBatches(count, keep);
+    let best = null;
+    let bestUsed = -1;
+    for (let i = 0; i < 80; i++) {
+      const batches = buildBatches(count, keep);
+      const used = splitOnHandByUse(batches).used.length;
+      if (used > bestUsed) {
+        best = batches;
+        bestUsed = used;
+      }
     }
+    return best;
+  }
 
-    state.batches = newBatches;
-    persistLastCombo(markTimestamp);
-    renderComboView();
+  function generateBatches({ markTimestamp = true } = {}) {
+    const count = state.mode === "week" ? 2 : 1;
+    const keep = Array.from({ length: count }, (_, b) => {
+      const prev = state.batches[b]?.slots || {};
+      return Object.fromEntries(
+        SLOT_ORDER.filter((s) => state.locks[`${b}:${s}`] && RECIPE_MAP[prev[s]]).map((s) => [s, prev[s]])
+      );
+    });
+    if (markTimestamp) rememberCombo();
+    state.batches = rollBatches(count, keep);
+    // A new combo is a new shopping trip: only what was bought for locked dishes still counts
+    keepBoughtFor(new Set(keep.flatMap((slots) => Object.values(slots))));
+    commitCombo(markTimestamp);
+  }
+
+  function setBatchSlot(batchIdx, slotId, recipeId, { lock = false } = {}) {
+    state.batches[batchIdx].slots[slotId] = recipeId;
+    const key = `${batchIdx}:${slotId}`;
+    if (lock) state.locks[key] = true;
+    else delete state.locks[key];
+  }
+
+  function otherDishIds(batchIdx, slotId) {
+    return new Set(
+      state.batches.flatMap((b, i) =>
+        SLOT_ORDER.filter((s) => i !== batchIdx || s !== slotId).map((s) => b.slots[s])
+      )
+    );
+  }
+
+  function rollReplacement(batchIdx, slotId) {
+    const batch = state.batches[batchIdx];
+    const exclude = otherDishIds(batchIdx, slotId).add(batch.slots[slotId]);
+    const rest = { ...batch.slots };
+    delete rest[slotId];
+    return chooseRecipeForSlot(slotId, rest, exclude);
   }
 
   function swapSingleSlot(batchIdx, slotId) {
+    if (!state.batches[batchIdx]) return;
+    const replacement = rollReplacement(batchIdx, slotId);
+    if (!replacement) return;
+    rememberCombo();
+    setBatchSlot(batchIdx, slotId, replacement.id);
+    commitCombo();
+    toastWithUndo(`已更换为：${replacement.name}`);
+  }
+
+  // Put one specific recipe into the combo; locked, because the user chose it by name
+  function pickRecipeForBatch(batchIdx, recipeId) {
+    const r = RECIPE_MAP[recipeId];
     const batch = state.batches[batchIdx];
-    if (!batch) return;
-    const currentId = batch.slots[slotId];
+    if (!r || !batch || batch.slots[r.slot] === recipeId) return;
+    const replaced = RECIPE_MAP[batch.slots[r.slot]];
+    rememberCombo();
+    setBatchSlot(batchIdx, r.slot, recipeId, { lock: true });
+    commitCombo();
+    toastWithUndo(`已放进搭配并锁定${replaced ? `，换掉了「${replaced.name}」` : ""}`);
+  }
 
-    // Exclude current dish + dishes in other batches so swap always changes dish
-    const crossIds = new Set();
-    if (currentId) crossIds.add(currentId);
-    state.batches.forEach((b, idx) => {
-      if (idx !== batchIdx) {
-        Object.values(b.slots).forEach((id) => id && crossIds.add(id));
-      }
-    });
+  // Ticking a preference only replaces the dishes that break it
+  const PREF_CONFLICT = {
+    noSeafood: (r) => r.hasSeafood,
+    noSpicy: (r) => r.spicy,
+    lazy: isSlowDish
+  };
 
-    const tempSlots = { ...batch.slots };
-    delete tempSlots[slotId];
-    const replacement = chooseRecipeForSlot(slotId, tempSlots, crossIds);
-    if (replacement) {
-      batch.slots[slotId] = replacement.id;
-      delete state.locks[`${batchIdx}:${slotId}`];
-      persistLastCombo();
-      renderComboView();
-      showToast(`已更换为：${replacement.name}`);
+  function setPreference(pref, on) {
+    const before = comboSnapshot();
+    state.prefs[pref] = on;
+    const swapped = [];
+    const lockedConflicts = [];
+    if (on) {
+      state.batches.forEach((batch, b) => {
+        SLOT_ORDER.forEach((slotId) => {
+          const r = RECIPE_MAP[batch.slots[slotId]];
+          if (!r || !PREF_CONFLICT[pref](r)) return;
+          if (state.locks[`${b}:${slotId}`]) {
+            lockedConflicts.push(r.name);
+            return;
+          }
+          const next = rollReplacement(b, slotId);
+          if (!next || PREF_CONFLICT[pref](next)) return;
+          setBatchSlot(b, slotId, next.id);
+          swapped.push(r.name);
+        });
+      });
     }
+    if (swapped.length) pushUndo(before);
+    commitCombo();
+    const parts = [];
+    if (swapped.length) parts.push(`换掉了：${swapped.join("、")}`);
+    if (lockedConflicts.length) parts.push(`锁定的没动：${lockedConflicts.join("、")}`);
+    if (swapped.length) toastWithUndo(parts.join("；"));
+    else showToast(parts.join("") || (on ? "已设置，当前搭配不用换" : "已取消，下次随机时生效"));
+  }
+
+  // Single <-> week keeps the first batch; the second one is parked so switching back restores it
+  let parkedBatch = null;
+  function setMode(nextMode) {
+    if (nextMode === state.mode || !state.batches.length) return;
+    rememberCombo();
+    const first = state.batches[0].slots;
+    state.mode = nextMode;
+    if (nextMode === "single") {
+      parkedBatch = state.batches[1]?.slots || null;
+      state.batches = [makeBatch(0, 1, first)];
+      SLOT_ORDER.forEach((s) => delete state.locks[`1:${s}`]);
+    } else {
+      const reusable = parkedBatch && !Object.values(parkedBatch).some((id) => Object.values(first).includes(id));
+      state.batches = reusable
+        ? [makeBatch(0, 2, first), makeBatch(1, 2, parkedBatch)]
+        : rollBatches(2, [first, {}]);
+    }
+    syncGeneratorControls();
+    commitCombo();
+    toastWithUndo(nextMode === "week" ? "已保留第一批，加上了周三那批" : "已保留第一批");
   }
 
   function toggleSlotLock(batchIdx, slotId) {
@@ -427,46 +713,200 @@
     } else {
       state.locks[key] = true;
     }
+    persistLastCombo();
     renderComboBatchesOnly();
+  }
+
+  // ----- Undo: every change to the combo can be taken back, also after a reload -----
+  const undoStack = loadJSON(STORAGE_KEYS.undo, []);
+
+  function comboSnapshot() {
+    return JSON.parse(
+      JSON.stringify({
+        mode: state.mode,
+        prefs: state.prefs,
+        batches: state.batches,
+        locks: state.locks,
+        checkedShop: state.checkedShop
+      })
+    );
+  }
+
+  function pushUndo(snapshot) {
+    if (!isValidBatchList(snapshot.batches)) return;
+    undoStack.push(snapshot);
+    if (undoStack.length > 10) undoStack.shift();
+    saveJSON(STORAGE_KEYS.undo, undoStack);
+  }
+
+  function rememberCombo() {
+    pushUndo(comboSnapshot());
+  }
+
+  function undoCombo() {
+    const prev = undoStack.pop();
+    if (!prev || !isValidBatchList(prev.batches)) return;
+    saveJSON(STORAGE_KEYS.undo, undoStack);
+    state.mode = prev.mode;
+    state.prefs = prev.prefs;
+    state.batches = prev.batches;
+    state.locks = prev.locks || {};
+    state.checkedShop = prev.checkedShop || {};
+    persistCheckedShop();
+    syncGeneratorControls();
+    commitCombo();
+    showToast("已恢复上一套搭配");
+  }
+
+  function toastWithUndo(msg) {
+    showToast(msg, { label: "撤销", onClick: undoCombo });
+  }
+
+  function commitCombo(markTimestamp = true) {
+    persistLastCombo(markTimestamp);
+    renderComboView();
   }
 
   function persistLastCombo(markTimestamp = true) {
     state.lastComboUpdatedAt = markTimestamp ? new Date().toISOString() : "";
-    saveJSON(STORAGE_KEYS.lastCombo, {
-      mode: state.mode,
-      prefs: state.prefs,
-      batches: state.batches,
-      updatedAt: state.lastComboUpdatedAt
-    });
+    saveJSON(STORAGE_KEYS.lastCombo, buildLastComboPayload());
     if (markTimestamp) scheduleAutoSync();
   }
 
-  function estimateBatchMinutes(batch) {
-    const ipMain = RECIPE_MAP[batch.slots.ip_main];
-    const afMain = RECIPE_MAP[batch.slots.af_main];
-    const indVeg = RECIPE_MAP[batch.slots.ind_veg];
-    const afColdVeg = RECIPE_MAP[batch.slots.af_cold_veg];
-    const carb = RECIPE_MAP[batch.slots.carb];
+  function buildLastComboPayload() {
+    return {
+      mode: state.mode,
+      prefs: state.prefs,
+      batches: state.batches,
+      locks: state.locks,
+      updatedAt: state.lastComboUpdatedAt || ""
+    };
+  }
 
-    const ipNeedsRiceFirst = carb && carb.appliance === "instant_pot";
-    const prepTotal =
-      (ipMain?.prepTimeMin || 10) +
-      (afMain?.prepTimeMin || 8) +
-      (indVeg?.prepTimeMin || 5) +
-      (afColdVeg?.prepTimeMin || 4);
+  function syncGeneratorControls() {
+    document.querySelectorAll(".seg-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.mode === state.mode);
+      b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode));
+    });
+    const boxes = { "pref-no-seafood": "noSeafood", "pref-no-spicy": "noSpicy", "pref-lazy": "lazy" };
+    Object.entries(boxes).forEach(([id, pref]) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = Boolean(state.prefs[pref]);
+    });
+  }
 
-    // Parallel cooking phase length: max of IP stew vs Air Fryer queue vs Induction
-    const afQueue =
-      (afMain?.cookTimeMin || 15) +
-      (afColdVeg?.appliance === "air_fryer" ? afColdVeg.cookTimeMin + 3 : 0) +
-      (carb?.appliance === "air_fryer" ? carb.cookTimeMin + 3 : 0);
-    const ipCook = (ipMain?.cookTimeMin || 25) + 8; // +8 min pressurize
-    const parallelPhase = Math.max(ipCook, afQueue, (indVeg?.cookTimeMin || 8) + 5);
+  // =========================================================================
+  // Parallel Schedule: simulates one cook and four appliances, minute by minute
+  // =========================================================================
+  const IP_PRESSURIZE_MIN = 8; // heating up before the Instant Pot countdown starts
+  const COOL_AND_BOX_MIN = 20;
 
-    const ricePhase = ipNeedsRiceFirst ? Math.max(carb.cookTimeMin + 6, prepTotal) : Math.max(18, Math.round(prepTotal * 0.75));
-    const coolAndBox = 20;
-    const total = Math.round((ricePhase + parallelPhase + coolAndBox) / 5) * 5;
-    return Math.min(120, Math.max(70, total));
+  // hands = minutes that need you, run = minutes that then run on their own.
+  // `uses` is held for both; list order is priority when several tasks are ready.
+  function buildTasks(batch) {
+    const [ip, af, veg, side, carb] = SLOT_ORDER.map((s) => RECIPE_MAP[batch.slots[s]]);
+    const tasks = [];
+    const add = (id, recipe, action, spec) =>
+      tasks.push({ id, recipe, action, hands: 0, run: 0, uses: null, needs: [], ...spec });
+
+    const riceInPot = carb.appliance === "instant_pot";
+    if (riceInPot) {
+      add("carb", carb, "淘米加水，下 Instant Pot", { hands: carb.prepTimeMin, run: carb.cookTimeMin, uses: "instant_pot" });
+      add("carb_out", carb, "盛进饭盒底部摊开，内胆冲一下", { hands: 4, uses: "instant_pot", needs: ["carb"] });
+    }
+
+    // Loading an appliance comes before any chopping, so machines never sit idle
+    if (ip.soak) add("soak", ip, ip.soak.label, { hands: 1, run: ip.soak.min });
+    if (ip.stovePrep) add("stove", ip, `电磁炉：${ip.stovePrep.label}`, { hands: 2, run: ip.stovePrep.min, uses: "induction" });
+    add("ip", ip, "下 Instant Pot，按菜谱设高压时间", {
+      hands: 3,
+      run: ip.cookTimeMin + IP_PRESSURIZE_MIN,
+      uses: "instant_pot",
+      needs: ["ip_prep", ip.soak && "soak", ip.stovePrep && "stove", riceInPot && "carb_out"].filter(Boolean)
+    });
+    if (!riceInPot) {
+      const inFryer = carb.appliance === "air_fryer";
+      add("carb", carb, inFryer ? "放进空气炸锅" : "放进微波炉", {
+        hands: 1,
+        run: carb.cookTimeMin,
+        uses: carb.appliance,
+        needs: ["carb_prep"]
+      });
+    }
+    add("af", af, "放进空气炸锅", { hands: 2, run: af.cookTimeMin, uses: "air_fryer", needs: ["af_prep"] });
+    if (side.appliance === "air_fryer") {
+      add("side", side, "接力放进空气炸锅", { hands: 2, run: side.cookTimeMin, uses: "air_fryer", needs: ["side_prep"] });
+    }
+    add("ip_out", ip, "开盖收汁，盛出来摊开散热", { hands: 4, needs: ["ip"] });
+
+    const ipPrep = () => add("ip_prep", ip, "洗切备好", { hands: ip.prepTimeMin });
+    if (!riceInPot) {
+      ipPrep();
+      add("carb_prep", carb, "洗净备好", { hands: carb.prepTimeMin });
+    }
+    add("af_prep", af, af.marinateMin ? "切好拌上腌料，静置入味" : "切好拌上调料", {
+      hands: af.prepTimeMin,
+      run: af.marinateMin || 0
+    });
+    if (riceInPot) ipPrep();
+    add("side_prep", side, side.appliance === "air_fryer" ? "洗切，拌油和调料" : "洗净擦干，单独装小盒", { hands: side.prepTimeMin });
+    add("veg_prep", veg, "洗切备好", { hands: veg.prepTimeMin });
+    add("veg", veg, "电磁炉现做", { hands: veg.cookTimeMin, uses: "induction", needs: ["veg_prep"] });
+    return tasks;
+  }
+
+  function simulateTasks(tasks) {
+    const done = {}; // id -> minute the task is fully finished
+    const freeAt = {}; // appliance -> minute it is free again
+    const order = [];
+    let now = 0;
+    while (order.length < tasks.length) {
+      const ready = tasks.find(
+        (t) => !(t.id in done) && t.needs.every((n) => done[n] <= now) && (freeAt[t.uses] || 0) <= now
+      );
+      if (!ready) {
+        now = Math.min(...[...Object.values(done), ...Object.values(freeAt)].filter((m) => m > now));
+        continue;
+      }
+      const finish = now + ready.hands + ready.run;
+      done[ready.id] = finish;
+      if (ready.uses) freeAt[ready.uses] = finish;
+      order.push({ ...ready, start: now, handsEnd: now + ready.hands, end: finish });
+      now += ready.hands;
+    }
+    return { order, cookingEnd: Math.max(...Object.values(done)) };
+  }
+
+  const scheduleCache = new Map();
+  function buildSchedule(batch) {
+    const key = SLOT_ORDER.map((s) => batch.slots[s]).join("|");
+    if (scheduleCache.has(key)) return scheduleCache.get(key);
+
+    const { order, cookingEnd } = simulateTasks(buildTasks(batch));
+    // Same dish, back to back, nothing running in between: one step for the reader
+    const steps = [];
+    order.forEach((t) => {
+      const last = steps[steps.length - 1];
+      if (last && last.recipe === t.recipe && !last.run && last.handsEnd === t.start) {
+        Object.assign(last, { id: `${last.id}+${t.id}`, action: `${last.action}，${t.action}`, run: t.run, uses: t.uses || last.uses, handsEnd: t.handsEnd, end: t.end });
+      } else {
+        steps.push({ ...t });
+      }
+    });
+    steps.push({
+      id: "box",
+      recipe: null,
+      action: "菜摊开散热约 15 分钟，顺手洗锅；不烫手就盖盖装盒，进冰箱",
+      start: cookingEnd,
+      hands: COOL_AND_BOX_MIN,
+      handsEnd: cookingEnd + COOL_AND_BOX_MIN,
+      run: 0,
+      end: cookingEnd + COOL_AND_BOX_MIN
+    });
+    const total = cookingEnd + COOL_AND_BOX_MIN;
+    const schedule = { steps, total, roundedTotal: Math.ceil(total / 5) * 5 };
+    scheduleCache.set(key, schedule);
+    return schedule;
   }
 
   // =========================================================================
@@ -478,14 +918,46 @@
     renderParallelTimeline();
   }
 
+  function renderOnHandBar() {
+    const bar = document.getElementById("on-hand-bar");
+    if (!bar) return;
+    const ids = getOnHandIds();
+    bar.classList.toggle("hidden", !ids.length);
+    if (!ids.length) return;
+    const { unused } = splitOnHandByUse(state.batches);
+    bar.innerHTML = `
+      <span class="on-hand-label">🧊 优先用掉：</span>
+      ${ids
+        .map((id) => {
+          const isUsed = !unused.includes(id);
+          return `<button type="button" class="on-hand-chip ${isUsed ? "used" : ""}" data-remove-on-hand="${id}"
+            aria-label="${escapeHtml(INGREDIENT_MAP[id].name)}，${isUsed ? "这套用上了" : "这套没用上"}，点击移除"
+          >${isUsed ? "✓ " : ""}${escapeHtml(INGREDIENT_MAP[id].name)} <span aria-hidden="true">✕</span></button>`;
+        })
+        .join("")}
+      ${unused.length ? `<span class="on-hand-hint">没打勾的这套没用上</span>` : ""}
+    `;
+  }
+
+  function noteBadgeText(recipeId) {
+    const note = getRecipeNote(recipeId);
+    const days = daysSinceCooked(recipeId);
+    const parts = [];
+    if (note.rating) parts.push(`★${note.rating}`);
+    if (days !== null) parts.push(days === 0 ? "今天做过" : `${days} 天前做过`);
+    return parts.join(" · ") || "有笔记";
+  }
+
   function renderComboBatchesOnly() {
     const container = document.getElementById("combo-results");
     if (!container) return;
+    renderOnHandBar();
+    const undoBtn = document.getElementById("btn-undo-combo");
+    if (undoBtn) undoBtn.disabled = undoStack.length === 0;
 
     container.innerHTML = state.batches
       .map((batch, bIdx) => {
-        const dishes = SLOT_ORDER.map((s) => RECIPE_MAP[batch.slots[s]]).filter(Boolean);
-        const estMin = estimateBatchMinutes(batch);
+        const dishes = batchRecipes(batch);
 
         const proteinLabels = [];
         const pMap = { beef: "牛肉", chicken: "鸡肉", pork: "猪肉", seafood: "海鲜", tofu: "豆制品" };
@@ -503,10 +975,8 @@
           if (!r) return "";
           const slotInfo = DATA.slots[slotId];
           const appInfo = DATA.appliances[r.appliance];
-          const lockKey = `${bIdx}:${slotId}`;
-          const isLocked = Boolean(state.locks[lockKey]);
-          const noted = hasAnyNote(r.id);
-          const noteObj = getRecipeNote(r.id);
+          const isLocked = Boolean(state.locks[`${bIdx}:${slotId}`]);
+          const at = `data-batch="${bIdx}" data-slot="${slotId}"`;
 
           const ingPreview = r.ingredients
             .slice(0, 3)
@@ -518,28 +988,24 @@
               <div class="slot-top">
                 <span class="slot-role">${escapeHtml(slotInfo.role)}</span>
                 <div class="slot-actions">
-                  <button
-                    class="icon-btn ${isLocked ? "locked" : ""}"
-                    data-action="lock"
-                    data-batch="${bIdx}"
-                    data-slot="${slotId}"
+                  <button type="button" class="icon-btn ${isLocked ? "locked" : ""}" data-action="lock" ${at}
+                    aria-pressed="${isLocked}" aria-label="锁定${escapeHtml(r.name)}"
                     title="${isLocked ? "点击解锁" : "锁定这道菜，随机时保留"}"
                   >${isLocked ? "🔒" : "🔓"}</button>
-                  <button
-                    class="icon-btn"
-                    data-action="swap"
-                    data-batch="${bIdx}"
-                    data-slot="${slotId}"
-                    title="单独换一道同类菜"
+                  <button type="button" class="icon-btn" data-action="pick" ${at}
+                    aria-label="从列表里挑一道，换掉${escapeHtml(r.name)}" title="从列表里挑一道"
+                  >📋</button>
+                  <button type="button" class="icon-btn" data-action="swap" ${at}
+                    aria-label="随机换掉${escapeHtml(r.name)}" title="随机换一道同类菜"
                   >🔄</button>
                 </div>
               </div>
 
-              <div class="slot-clickable" data-open-recipe="${r.id}">
-                <div>
+              <div class="slot-clickable" data-open-recipe="${r.id}" role="button" tabindex="0">
+                <div class="slot-badges">
                   <span class="badge ${appInfo.colorClass}">${appInfo.icon} ${appInfo.short}</span>
                   ${r.eatPriority === "early" ? `<span class="badge badge-early">前2天先吃</span>` : ""}
-                  ${noted ? `<span class="badge badge-note">📝 笔记${noteObj.rating ? ` ★${noteObj.rating}` : ""}</span>` : ""}
+                  ${hasAnyNote(r.id) ? `<span class="badge badge-note">${noteBadgeText(r.id)}</span>` : ""}
                 </div>
                 <h4 class="slot-dish-name">${escapeHtml(r.name)}</h4>
                 <div class="slot-ing-preview">${escapeHtml(ingPreview)}</div>
@@ -559,9 +1025,9 @@
               <div>
                 <h3 class="batch-title">${escapeHtml(batch.title)}</h3>
                 <div class="batch-meta">
-                  <span class="meta-pill">⏱️ 并行预计约 ${estMin} 分钟</span>
-                  <span class="meta-pill">🥩 蛋白搭配：${escapeHtml(proteinLabels.join(" + ") || "均衡")}</span>
-                  <span class="meta-pill">🍱 冷藏 3–4 天 · 耐复热</span>
+                  <span class="meta-pill">⏱️ 并行约 ${buildSchedule(batch).roundedTotal} 分钟</span>
+                  <span class="meta-pill">🥩 ${escapeHtml(proteinLabels.join(" + ") || "均衡")}</span>
+                  <span class="meta-pill">🍱 冷藏 3–4 天</span>
                 </div>
               </div>
             </div>
@@ -579,121 +1045,246 @@
       .join("");
   }
 
-  function buildAggregatedShoppingData() {
-    const aisles = {
-      protein: new Map(),
-      produce: new Map(),
-      tofu_grain: new Map(),
-      pantry: new Map()
+  // ----- Shopping list -----
+  const AISLES = ["protein", "produce", "tofu_grain", "pantry"];
+  // Dry goods keep for months, so like seasonings they can be marked 家里常备
+  const DRY_GOODS = new Set(["white_rice", "quinoa", "brown_rice", "yuba"]);
+  const WEEK_DAYS = ["周日", "周三"];
+  const DAYS_UNTIL_SECOND_BATCH = 3;
+
+  // "2 个中等" -> { lo: 2, hi: 2, unit: "个" };  "4–6 个" -> { lo: 4, hi: 6, unit: "个" }
+  function parseAmount(text) {
+    const m = /^(半|\d+(?:\.\d+)?)(?:\s*[–-]\s*(\d+(?:\.\d+)?))?\s*(量杯|g|ml|个|根|包|袋|罐|盒)/.exec(text.trim());
+    if (!m) return null;
+    const lo = m[1] === "半" ? 0.5 : Number(m[1]);
+    return { lo, hi: m[2] ? Number(m[2]) : lo, unit: m[3] };
+  }
+
+  function formatQuantity({ lo, hi, unit }) {
+    const num = (n) => String(Math.round(n * 100) / 100);
+    if (lo === 0.5 && hi === 0.5 && unit !== "量杯") return `半${unit}`;
+    const range = lo === hi ? num(lo) : `${num(lo)}–${num(hi)}`;
+    const space = unit === "g" || unit === "ml" ? "" : " ";
+    const pounds = unit === "g" && lo === hi && lo >= 300 ? ` (约 ${(lo / 453.6).toFixed(1)} lb)` : "";
+    return `${range}${space}${unit}${pounds}`;
+  }
+
+  function sumAmounts(amounts) {
+    if (amounts.length === 1) return amounts[0];
+    const byUnit = new Map();
+    const unparsed = [];
+    amounts.forEach((text) => {
+      const q = parseAmount(text);
+      if (!q) {
+        unparsed.push(text);
+        return;
+      }
+      const sum = byUnit.get(q.unit) || { lo: 0, hi: 0, unit: q.unit };
+      byUnit.set(q.unit, { lo: sum.lo + q.lo, hi: sum.hi + q.hi, unit: q.unit });
+    });
+    return [...[...byUnit.values()].map(formatQuantity), ...unparsed].join(" + ");
+  }
+
+  function buildShoppingItems() {
+    const items = new Map();
+    const add = (aisle, id, use) => {
+      const key = `${aisle}:${id}`;
+      if (!items.has(key)) items.set(key, { key, id, aisle, uses: [] });
+      items.get(key).uses.push(use);
     };
-
-    state.batches.forEach((batch) => {
-      SLOT_ORDER.forEach((slotId) => {
-        const r = RECIPE_MAP[batch.slots[slotId]];
-        if (!r) return;
-
+    state.batches.forEach((batch, b) => {
+      batchRecipes(batch).forEach((r) => {
         r.ingredients.forEach((ing) => {
-          const aisleKey = aisles[ing.aisle] ? ing.aisle : "produce";
-          const bucket = aisles[aisleKey];
-          if (!bucket.has(ing.id)) {
-            bucket.set(ing.id, {
-              id: ing.id,
-              name: ing.name,
-              en: ing.en,
-              usTip: ing.usTip || "",
-              uses: []
-            });
-          }
-          bucket.get(ing.id).uses.push({ amount: ing.amount, dish: r.name });
+          add(AISLES.includes(ing.aisle) ? ing.aisle : "produce", ing.id, {
+            recipeId: r.id, dish: r.name, batch: b, amount: ing.amount, name: ing.name, en: ing.en
+          });
         });
-
         r.seasonings.forEach((sea) => {
-          const bucket = aisles.pantry;
           const meta = SEASONING_MAP[sea.id];
-          if (!bucket.has(sea.id)) {
-            bucket.set(sea.id, {
-              id: sea.id,
-              name: meta ? meta.name : sea.name,
-              en: meta ? meta.en : "",
-              uses: []
-            });
-          }
-          bucket.get(sea.id).uses.push({ amount: sea.amount, dish: r.name });
+          add("pantry", sea.id, {
+            recipeId: r.id, dish: r.name, batch: b, amount: sea.amount, name: meta ? meta.name : sea.name, en: meta ? meta.en : ""
+          });
         });
       });
     });
 
-    return aisles;
+    return [...items.values()].map((item) => {
+      const { id, uses } = item;
+      // Recipes word the same ingredient differently; fall back to the catalog name once they disagree
+      const sameName = uses.every((u) => u.name === uses[0].name);
+      const label = sameName ? uses[0] : INGREDIENT_MAP[id] || uses[0];
+      const canStock = item.aisle === "pantry" || DRY_GOODS.has(id);
+      const bought = state.checkedShop[item.key];
+      let status = "buy";
+      if (canStock && state.pantry[id]?.on) status = "stocked";
+      else if (state.onHand[id]?.on) status = "onHand";
+      else if (Array.isArray(bought) && uses.every((u) => bought.includes(u.recipeId))) status = "bought";
+      return {
+        ...item,
+        name: label.name,
+        en: label.en,
+        canStock,
+        status,
+        total: item.aisle === "pantry" ? "" : sumAmounts(uses.map((u) => u.amount)),
+        freeze: item.aisle === "protein" ? freezeAdvice(id, uses) : null
+      };
+    });
+  }
+
+  // Week mode: raw meat bought for Sunday may not keep until Wednesday
+  function freezeAdvice(id, uses) {
+    const days = INGREDIENT_MAP[id]?.rawFridgeDays;
+    const later = state.mode === "week" ? uses.filter((u) => u.batch === 1) : [];
+    if (!days || !later.length) return null;
+    const amount = sumAmounts(later.map((u) => u.amount));
+    return days < DAYS_UNTIL_SECOND_BATCH
+      ? { mustFreeze: true, text: `❄️ 周三用的 ${amount}：买回来先冷冻，周二晚上移到冷藏室解冻` }
+      : { mustFreeze: false, text: `🧊 周三用的 ${amount}：周日买可以冷藏到周三，买得更早就先冷冻` };
+  }
+
+  function keepBoughtFor(recipeIds) {
+    const next = {};
+    Object.entries(state.checkedShop).forEach(([key, ids]) => {
+      const kept = Array.isArray(ids) ? ids.filter((id) => recipeIds.has(id)) : [];
+      if (kept.length) next[key] = kept;
+    });
+    if (JSON.stringify(next) === JSON.stringify(state.checkedShop)) return;
+    state.checkedShop = next;
+    persistCheckedShop();
+  }
+
+  // Ticks used to be plain `true`. On seasonings that meant "already at home", so those become 家里常备.
+  function upgradeOldChecks() {
+    const old = Object.keys(state.checkedShop).filter((key) => state.checkedShop[key] === true);
+    if (!old.length) return;
+    const current = new Map(buildShoppingItems().map((i) => [i.key, i]));
+    old.forEach((key) => {
+      const id = key.split(":")[1];
+      delete state.checkedShop[key];
+      if (key.startsWith("pantry:")) {
+        if (!state.pantry[id]) state.pantry[id] = { on: true, at: state.checkedShopUpdatedAt || new Date().toISOString() };
+      } else if (current.has(key)) {
+        state.checkedShop[key] = current.get(key).uses.map((u) => u.recipeId);
+      }
+    });
+    saveJSON(STORAGE_KEYS.pantry, state.pantry);
+    saveJSON(STORAGE_KEYS.checkedShop, { items: state.checkedShop, updatedAt: state.checkedShopUpdatedAt });
+  }
+
+  function setFlags(mapName, ids, on) {
+    const at = new Date().toISOString();
+    ids.forEach((id) => {
+      state[mapName][id] = { on, at };
+    });
+    saveJSON(STORAGE_KEYS[mapName], state[mapName]);
+    scheduleAutoSync();
+  }
+
+  function renderShopItem(item) {
+    const week = state.batches.length > 1;
+    const checked = item.status === "bought";
+    const uses = item.uses
+      .map((u) => {
+        const variant = u.name !== item.name && item.aisle !== "pantry" ? `${u.name} ` : "";
+        const amount = item.uses.length > 1 && item.aisle !== "pantry" ? `${variant}${u.amount} ` : "";
+        return `${amount}${week ? `${WEEK_DAYS[u.batch]}·` : ""}${u.dish}`;
+      })
+      .join(item.aisle === "pantry" ? "、" : "；");
+    const action =
+      item.status === "stocked"
+        ? `<button type="button" class="shop-action" data-stock-off="${item.id}">用完了</button>`
+        : item.status === "onHand"
+        ? `<button type="button" class="shop-action" data-remove-on-hand="${item.id}">不够，要买</button>`
+        : item.canStock
+        ? `<button type="button" class="shop-action" data-stock-on="${item.id}">家里常备</button>`
+        : "";
+    const tickable = item.status === "buy" || checked;
+    const body = `
+      <span class="shop-item-main">
+        <strong>${escapeHtml(item.name)}</strong>
+        ${item.en ? `<span class="shop-en">${escapeHtml(item.en)}</span>` : ""}
+        ${item.total ? `<span class="shop-total">${escapeHtml(item.total)}</span>` : ""}
+        <span class="shop-amount">${escapeHtml(uses)}</span>
+      </span>
+    `;
+    return `
+      <li class="shop-item ${checked ? "checked" : ""}" data-shop-key="${escapeHtml(item.key)}">
+        <div class="shop-row">
+          ${tickable ? `<label class="shop-tick"><input type="checkbox" ${checked ? "checked" : ""} />${body}</label>` : `<div class="shop-tick">${body}</div>`}
+          ${action}
+        </div>
+        ${item.freeze ? `<div class="shop-freeze ${item.freeze.mustFreeze ? "must" : ""}">${escapeHtml(item.freeze.text)}</div>` : ""}
+      </li>
+    `;
   }
 
   function renderShoppingList() {
     const body = document.getElementById("shopping-list-body");
     if (!body) return;
-    const aisles = buildAggregatedShoppingData();
-    const order = ["protein", "produce", "tofu_grain", "pantry"];
+    const items = buildShoppingItems();
+    const toBuy = items.filter((i) => i.status === "buy").length;
+    const bought = items.filter((i) => i.status === "bought").length;
+    const onHand = items.filter((i) => i.status === "onHand");
+    const stocked = items.filter((i) => i.status === "stocked");
+    const wasOpen = body.querySelector(".stocked-group")?.open;
 
-    body.innerHTML = order
-      .map((aisleKey) => {
-        const map = aisles[aisleKey];
-        if (!map || map.size === 0) return "";
-        const itemsHtml = Array.from(map.values())
-          .map((item) => {
-            const checkKey = `${aisleKey}:${item.id}`;
-            const isChecked = Boolean(state.checkedShop[checkKey]);
-            const detailText =
-              aisleKey === "pantry"
-                ? `用于：${item.uses.map((u) => u.dish).join("、")}`
-                : item.uses.map((u) => `${u.amount}（${u.dish}）`).join(" + ");
+    const sub = document.getElementById("shopping-sub");
+    if (sub) sub.textContent = toBuy ? `还要买 ${toBuy} 样${bought ? `，已买 ${bought} 样` : ""}` : "都买齐了 ✓";
+    setTabCount("shop", toBuy ? String(toBuy) : "✓");
 
-            return `
-              <li class="shop-item ${isChecked ? "checked" : ""}" data-shop-key="${escapeHtml(checkKey)}">
-                <input type="checkbox" ${isChecked ? "checked" : ""} aria-label="${escapeHtml(item.name)}" />
-                <div class="shop-item-main">
-                  <strong>${escapeHtml(item.name)}</strong>
-                  ${item.en ? `<span class="shop-en">${escapeHtml(item.en)}</span>` : ""}
-                  <span class="shop-amount">${escapeHtml(detailText)}</span>
-                </div>
-              </li>
-            `;
-          })
-          .join("");
+    const aisleHtml = AISLES.map((aisle) => {
+      const list = items.filter((i) => i.aisle === aisle && (i.status === "buy" || i.status === "bought"));
+      if (!list.length) return "";
+      const bulk =
+        aisle === "pantry" && list.some((i) => i.status === "buy")
+          ? `<button type="button" class="shop-action" data-stock-all>这些家里都有</button>`
+          : "";
+      return `
+        <div class="aisle-group">
+          <h4 class="aisle-title"><span>${DATA.aisleLabels[aisle]}</span>${bulk}</h4>
+          <ul class="shop-items">${list.map(renderShopItem).join("")}</ul>
+        </div>
+      `;
+    }).join("");
 
-        return `
-          <div class="aisle-group">
-            <h4 class="aisle-title">${DATA.aisleLabels[aisleKey]}</h4>
-            <ul class="shop-items">${itemsHtml}</ul>
-          </div>
-        `;
-      })
-      .join("");
+    const onHandHtml = onHand.length
+      ? `
+        <div class="aisle-group">
+          <h4 class="aisle-title"><span>🧊 冰箱里已有，核对一下够不够</span></h4>
+          <ul class="shop-items">${onHand.map(renderShopItem).join("")}</ul>
+        </div>`
+      : "";
+
+    const stockedHtml = stocked.length
+      ? `
+        <details class="stocked-group" ${wasOpen ? "open" : ""}>
+          <summary>🏠 家里常备，不用买（${stocked.length}）</summary>
+          <ul class="shop-items">${stocked.map(renderShopItem).join("")}</ul>
+        </details>`
+      : "";
+
+    body.innerHTML = aisleHtml + onHandHtml + stockedHtml;
+  }
+
+  function buildShoppingText() {
+    const items = buildShoppingItems();
+    const pending = items.filter((i) => i.status === "buy");
+    // Everything ticked already: copy the whole list rather than an empty one
+    const list = pending.length ? pending : items.filter((i) => i.status === "bought");
+    const lines = ["【备餐小灶 · 美国超市采购清单】"];
+    const line = (item) =>
+      `☐ ${item.name}${item.en ? ` (${item.en})` : ""}${item.total ? ` — ${item.total}` : ""}${item.freeze ? `\n   ${item.freeze.text}` : ""}`;
+    AISLES.forEach((aisle) => {
+      const group = list.filter((i) => i.aisle === aisle);
+      if (group.length) lines.push(`\n${DATA.aisleLabels[aisle]}`, ...group.map(line));
+    });
+    const onHand = items.filter((i) => i.status === "onHand");
+    if (onHand.length) lines.push("\n🧊 冰箱里已有，核对够不够", ...onHand.map(line));
+    return lines.join("\n");
   }
 
   function copyShoppingListToClipboard() {
-    const aisles = buildAggregatedShoppingData();
-    const order = ["protein", "produce", "tofu_grain", "pantry"];
-    const lines = ["【备餐小灶 · 美国超市采购清单】"];
-    const hasUnchecked = order.some((k) =>
-      Array.from(aisles[k].values()).some((item) => !state.checkedShop[`${k}:${item.id}`])
-    );
-
-    order.forEach((aisleKey) => {
-      const items = Array.from(aisles[aisleKey].values()).filter((item) => {
-        if (!hasUnchecked) return true;
-        return !state.checkedShop[`${aisleKey}:${item.id}`];
-      });
-      if (!items.length) return;
-      lines.push(`\n${DATA.aisleLabels[aisleKey]}`);
-      items.forEach((item) => {
-        const enPart = item.en ? ` (${item.en})` : "";
-        const amtPart =
-          aisleKey === "pantry"
-            ? ""
-            : ` — ${item.uses.map((u) => u.amount).join(" + ")}`;
-        lines.push(`☐ ${item.name}${enPart}${amtPart}`);
-      });
-    });
-
-    const text = lines.join("\n");
+    const text = buildShoppingText();
     const fallbackCopy = () => {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -703,7 +1294,7 @@
       ta.select();
       try {
         document.execCommand("copy");
-        showToast("已复制未勾选的中英文采购清单！");
+        showToast("已复制还没买的中英文清单！");
       } catch {
         showToast("复制失败，请手动选中清单复制");
       }
@@ -712,7 +1303,7 @@
 
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(
-        () => showToast("已复制未勾选的中英文采购清单！"),
+        () => showToast("已复制还没买的中英文清单！"),
         fallbackCopy
       );
     } else {
@@ -720,124 +1311,109 @@
     }
   }
 
+  // ----- Timeline -----
+  function formatClock(min) {
+    return `${Math.floor(min / 60)}:${String(min % 60).padStart(2, "0")}`;
+  }
+
+  // Ticks belong to one exact combo and stay on this device
+  function comboKey() {
+    return state.batches.map((b) => SLOT_ORDER.map((s) => b.slots[s]).join("|")).join("/");
+  }
+
+  function getTimelineDone() {
+    const saved = loadJSON(STORAGE_KEYS.timeline, {});
+    return saved.combo === comboKey() && Array.isArray(saved.done) ? saved.done : [];
+  }
+
+  function toggleTimelineStep(stepKey) {
+    const done = new Set(getTimelineDone());
+    if (!done.delete(stepKey)) done.add(stepKey);
+    saveJSON(STORAGE_KEYS.timeline, { combo: comboKey(), done: [...done] });
+    renderParallelTimeline();
+  }
+
+  function thawNames(batch) {
+    const names = batchRecipes(batch)
+      .flatMap((r) => r.ingredients)
+      .filter((i) => INGREDIENT_MAP[i.id]?.rawFridgeDays < DAYS_UNTIL_SECOND_BATCH)
+      .map((i) => INGREDIENT_MAP[i.id].name);
+    return [...new Set(names)];
+  }
+
+  function renderTimelineStep(step, stepKey, isDone, isNext) {
+    const app = step.uses ? DATA.appliances[step.uses] : null;
+    const timerMin = step.run;
+    const timerTag = { soak: "泡发", stove: "焯水/煮蛋", af_prep: "腌制" }[step.id];
+    const timerLabel = step.recipe ? (timerTag ? `${step.recipe.name} · ${timerTag}` : step.recipe.name) : "";
+    return `
+      <li class="timeline-step ${isDone ? "done" : ""} ${isNext ? "next" : ""}">
+        <label class="timeline-tick">
+          <input type="checkbox" data-timeline-step="${escapeHtml(stepKey)}" ${isDone ? "checked" : ""} />
+          <span class="timeline-main">
+            <span class="timeline-time">${escapeHtml(step.when || formatClock(step.start))}${app ? ` · ${app.icon} ${app.label}` : ""}</span>
+            ${step.recipe ? `<span class="timeline-title">${escapeHtml(step.recipe.name)}</span>` : ""}
+            <span class="timeline-desc">${escapeHtml(step.action)}${timerMin ? `（${formatClock(step.end)} 好）` : ""}</span>
+          </span>
+        </label>
+        ${
+          step.recipe || timerMin
+            ? `<div class="timeline-actions">
+                ${timerMin ? `<button type="button" class="shop-action" data-start-timer="${timerMin}" data-timer-label="${escapeHtml(timerLabel)}">⏱ 计时 ${timerMin} 分钟</button>` : ""}
+                ${step.recipe ? `<button type="button" class="shop-action" data-cook="${step.recipe.id}">看步骤</button>` : ""}
+              </div>`
+            : ""
+        }
+      </li>
+    `;
+  }
+
   function renderParallelTimeline() {
     const body = document.getElementById("timeline-body");
     if (!body) return;
+    const done = new Set(getTimelineDone());
+    const totals = state.batches.map((b) => buildSchedule(b).roundedTotal);
+    const sub = document.getElementById("timeline-sub");
+    if (sub) sub.textContent = `按这套菜的实际时间排的，约 ${totals.join(" + ")} 分钟；做完一步勾一步`;
+    setTabCount("time", `${totals.join("+")}分`);
 
     body.innerHTML = state.batches
-      .map((batch) => {
-        const ipMain = RECIPE_MAP[batch.slots.ip_main];
-        const afMain = RECIPE_MAP[batch.slots.af_main];
-        const indVeg = RECIPE_MAP[batch.slots.ind_veg];
-        const afColdVeg = RECIPE_MAP[batch.slots.af_cold_veg];
-        const carb = RECIPE_MAP[batch.slots.carb];
-        const ipNeedsRice = carb && carb.appliance === "instant_pot";
-
-        const steps = [];
-
-        if (ipNeedsRice) {
-          steps.push({
-            time: "0:00 – 0:25",
-            title: `启动主食「${carb.name}」+ 同步洗切腌菜`,
-            bullets: [
-              `Instant Pot 先下锅煮「${carb.name}」（高压 + 自然泄压约 ${carb.cookTimeMin} 分钟）。`,
-              `趁煮饭期间切完所有配菜，把「${afMain.name}」拌料腌上。`,
-              `若「${ipMain.name}」需要焯水/煮蛋，直接用电磁炉顺手搞定。`
-            ]
-          });
-          steps.push({
-            time: "0:25 – 0:30",
-            title: "盛饭进饭盒底部，清空 Instant Pot",
-            bullets: [
-              "杂粮饭均分盛进 5–6 个玻璃饭盒底部（摊开散热更快），Instant Pot 内胆随手冲一下。"
-            ]
-          });
-          const parallelBullets = [
-            `🍲 Instant Pot：下锅托管「${ipMain.name}」（高压+泄压约 ${ipMain.cookTimeMin} 分钟）。`,
-            `🔥 空气炸锅第 1 锅：垫油纸烤「${afMain.name}」（约 ${afMain.cookTimeMin} 分钟）。`
-          ];
-          if (afColdVeg.appliance === "air_fryer") {
-            parallelBullets.push(`🔥 空气炸锅第 2 锅：主菜出锅后顺手接力烤「${afColdVeg.name}」（约 ${afColdVeg.cookTimeMin} 分钟）。`);
-          } else {
-            parallelBullets.push(`🥗 免煮冷配：洗净擦干「${afColdVeg.name}」，装进小冷配盒。`);
-          }
-          parallelBullets.push(`🍳 电磁炉：抽空花 ${indVeg.cookTimeMin + 3} 分钟快手完成「${indVeg.name}」。`);
-
-          steps.push({
-            time: "0:30 – 1:15",
-            title: "三线并行托管期（最省力阶段！）",
-            bullets: parallelBullets
-          });
-          steps.push({
-            time: "1:15 – 1:45",
-            title: "收汁散热 + 顺手洗锅 + 装盒冷藏",
-            bullets: [
-              `Instant Pot 开盖收汁或加咖喱块，趁热菜摊开散热 15 分钟把砧板和电磁炉锅洗完。`,
-              `降到不烫手时盖盖进冰箱冷藏（${afMain.eatPriority === "early" ? `先吃「${afMain.name}」，` : ""}炖菜放第 3–4 天越吃越香）。`
-            ]
-          });
-        } else {
-          // Non-IP carb! Zero IP conflict -> even faster!
-          steps.push({
-            time: "0:00 – 0:20",
-            title: "集中备菜 + 腌制主菜",
-            bullets: [
-              `把「${afMain.name}」拌料腌好静置；切完「${ipMain.name}」「${indVeg.name}」与主食所需食材。`,
-              `若「${ipMain.name}」需焯水/煮蛋，用电磁炉顺手完成。`
-            ]
-          });
-          const parallelBullets = [
-            `🍲 Instant Pot（无需等煮饭！）：直接下锅托管「${ipMain.name}」（约 ${ipMain.cookTimeMin} 分钟）。`,
-            `🔥 空气炸锅第 1 锅：垫纸烤「${afMain.name}」（约 ${afMain.cookTimeMin} 分钟）。`
-          ];
-          if (carb.appliance === "air_fryer") {
-            parallelBullets.push(`🔥 空气炸锅第 2 锅：接力烤主食「${carb.name}」（约 ${carb.cookTimeMin} 分钟）。`);
-          } else if (carb.appliance === "microwave_cold") {
-            parallelBullets.push(`⚡ 微波炉同步：10 分钟极速蒸熟主食「${carb.name}」，不占任何主锅！`);
-          }
-          if (afColdVeg.appliance === "air_fryer") {
-            parallelBullets.push(`🔥 空气炸锅接力：烤「${afColdVeg.name}」（约 ${afColdVeg.cookTimeMin} 分钟）。`);
-          } else {
-            parallelBullets.push(`🥗 免煮冷配：洗净擦干「${afColdVeg.name}」单独装袋/盒。`);
-          }
-          parallelBullets.push(`🍳 电磁炉：花 ${indVeg.cookTimeMin + 3} 分钟快手完成「${indVeg.name}」。`);
-
-          steps.push({
-            time: "0:20 – 1:05",
-            title: "全厨具并行托管期（无 IP 冲突，快 25 分钟！）",
-            bullets: parallelBullets
-          });
-          steps.push({
-            time: "1:05 – 1:30",
-            title: "散热洗锅 + 分装入冰箱",
-            bullets: [
-              "Instant Pot 开盖收汁，菜摊开略散热 15 分钟顺手把锅具洗完。",
-              "按 5–6 盒交叉装盘，不烫手即可盖盖入冷藏。"
-            ]
-          });
+      .map((batch, b) => {
+        const steps = buildSchedule(batch).steps.slice();
+        const thaw = b === 1 ? thawNames(batch) : [];
+        if (thaw.length) {
+          steps.unshift({ id: "thaw", when: "前一天 · 周二晚上", recipe: null, run: 0, action: `把冷冻的${thaw.join("、")}移到冷藏室解冻` });
         }
-
+        const keys = steps.map((s) => `${b}:${s.id}`);
+        const nextKey = keys.find((k) => !done.has(k));
+        const started = keys.some((k) => done.has(k));
         const heading = state.batches.length > 1 ? `<h4 class="timeline-batch-heading">${escapeHtml(batch.title)}</h4>` : "";
         return `
           ${heading}
-          <div class="timeline-list">
-            ${steps
-              .map(
-                (st) => `
-              <div class="timeline-step">
-                <div class="timeline-time">${escapeHtml(st.time)}</div>
-                <div class="timeline-title">${escapeHtml(st.title)}</div>
-                <ul class="timeline-desc">
-                  ${st.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}
-                </ul>
-              </div>
-            `
-              )
-              .join("")}
-          </div>
+          <ol class="timeline-list">
+            ${steps.map((s, i) => renderTimelineStep(s, keys[i], done.has(keys[i]), started && keys[i] === nextKey)).join("")}
+          </ol>
         `;
       })
       .join("");
+  }
+
+  // ----- Phone: 搭配 / 采购 / 时间轴 as three tabs instead of one long page -----
+  function setTabCount(pane, text) {
+    const el = document.getElementById(`tab-count-${pane}`);
+    if (el) el.textContent = text;
+  }
+
+  function setHomePane(pane, { scroll = true } = {}) {
+    const view = document.getElementById("view-generator");
+    if (!view) return;
+    view.dataset.pane = pane;
+    document.querySelectorAll(".home-tab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.pane === pane);
+      b.setAttribute("aria-pressed", String(b.dataset.pane === pane));
+    });
+    saveJSON(STORAGE_KEYS.ui, { pane });
+    if (scroll) window.scrollTo(0, 0);
   }
 
   // =========================================================================
@@ -927,6 +1503,16 @@
     if (seaBadge) {
       seaBadge.textContent = String(state.filters.seasonings.size);
       seaBadge.classList.toggle("hidden", state.filters.seasonings.size === 0);
+    }
+  }
+
+  function renderFacetToggle() {
+    const open = state.filters.facetOpen;
+    document.getElementById("facet-body")?.classList.toggle("hidden", !open);
+    const btn = document.getElementById("btn-toggle-facet");
+    if (btn) {
+      btn.innerHTML = `${open ? "收起" : "展开"}<span class="wide-only">筛选</span> ${open ? "▴" : "▾"}`;
+      btn.setAttribute("aria-expanded", String(open));
     }
   }
 
@@ -1039,7 +1625,6 @@
       .map((r) => {
         const appInfo = DATA.appliances[r.appliance];
         const noted = hasAnyNote(r.id);
-        const noteObj = getRecipeNote(r.id);
 
         const ingChips = r.ingredients
           .slice(0, 4)
@@ -1055,11 +1640,11 @@
           .join("");
 
         return `
-          <article class="recipe-card" data-open-recipe="${r.id}">
+          <article class="recipe-card" data-open-recipe="${r.id}" role="button" tabindex="0">
             <div class="recipe-card-badges">
               <span class="badge ${appInfo.colorClass}">${appInfo.icon} ${appInfo.short}</span>
               ${r.eatPriority === "early" ? `<span class="badge badge-early">前2天先吃</span>` : `<span class="badge badge-late">耐放 ${r.shelfLifeDays} 天</span>`}
-              ${noted ? `<span class="badge badge-note">📝 已有笔记${noteObj.rating ? ` ★${noteObj.rating}` : ""}</span>` : ""}
+              ${noted ? `<span class="badge badge-note">${noteBadgeText(r.id)}</span>` : ""}
             </div>
             <h3 class="recipe-card-title">${escapeHtml(r.name)}</h3>
             <p class="recipe-card-sub">${escapeHtml(r.subtitle)}</p>
@@ -1105,7 +1690,7 @@
               ? `最新打卡 (${n.logs[0].date})：${n.logs[0].text}`
               : "已添加快捷标签 / 评分";
             return `
-              <div class="note-summary-card" data-open-recipe="${r.id}">
+              <div class="note-summary-card" data-open-recipe="${r.id}" role="button" tabindex="0">
                 <div class="note-summary-top">
                   <strong>${escapeHtml(r.name)}</strong>
                   <span class="badge ${appInfo.colorClass}">${appInfo.icon} ${appInfo.short}</span>
@@ -1324,11 +1909,31 @@
 
     renderModalCookLogs(recipeId);
     bindModalNoteEvents(recipeId);
+    renderModalActions(recipeId);
 
-    const modal = document.getElementById("recipe-modal");
-    modal.classList.remove("hidden");
-    document.body.style.overflow = "hidden";
+    openLayer("recipe-modal", {
+      onClose: () => {
+        noteDraft.flush();
+        noteDraft = IDLE_DRAFT;
+        state.modalRecipeId = null;
+      }
+    });
     modalBody.scrollTop = 0;
+  }
+
+  function renderModalActions(recipeId) {
+    const el = document.getElementById("modal-actions");
+    if (!el) return;
+    const slotId = RECIPE_MAP[recipeId].slot;
+    const addButtons = state.batches
+      .map((batch, b) => {
+        const label = batchName(b);
+        return batch.slots[slotId] === recipeId
+          ? `<button type="button" class="btn btn-secondary" disabled>✓ 已在${label}</button>`
+          : `<button type="button" class="btn btn-secondary" data-pick="${recipeId}" data-batch="${b}">➕ 放进${label}</button>`;
+      })
+      .join("");
+    el.innerHTML = `${addButtons}<button type="button" class="btn btn-primary" data-cook="${recipeId}">👩‍🍳 开始做</button>`;
   }
 
   function renderModalCookLogs(recipeId) {
@@ -1350,6 +1955,25 @@
       `
       )
       .join("");
+  }
+
+  const IDLE_DRAFT = { isBusy: () => false, flush() {}, accept() {} };
+  let noteDraft = IDLE_DRAFT;
+
+  function refreshModalNoteUI(recipeId) {
+    const note = getRecipeNote(recipeId);
+    noteDraft.accept(note.text);
+    document.querySelectorAll("#note-star-picker .star-btn").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.star) <= note.rating);
+    });
+    const txt = document.getElementById("note-rating-text");
+    if (txt) txt.textContent = note.rating ? `${note.rating} / 5 星` : "还没打分";
+    document.querySelectorAll("#note-quick-tags [data-qtag]").forEach((b) => {
+      const on = note.tags.includes(b.dataset.qtag);
+      b.classList.toggle("active", on);
+      b.textContent = `${on ? "✓ " : "+ "}${b.dataset.qtag}`;
+    });
+    renderModalCookLogs(recipeId);
   }
 
   function bindModalNoteEvents(recipeId) {
@@ -1396,19 +2020,36 @@
     // Textarea auto-save
     const textarea = document.getElementById("note-textarea");
     let debounceTimer = null;
+    let savedText = textarea ? textarea.value : "";
+    let lastInputAt = 0;
+    let composing = false;
+    const saveText = () => {
+      clearTimeout(debounceTimer);
+      if (!textarea || textarea.value === savedText) return;
+      savedText = textarea.value;
+      updateRecipeNote(recipeId, { text: savedText });
+      markSaved();
+    };
+    noteDraft = {
+      isBusy: () => composing || Date.now() - lastInputAt < 1200,
+      flush: saveText,
+      accept: (text) => {
+        if (!textarea || textarea.value === text) return;
+        const caret = textarea.selectionStart;
+        textarea.value = text;
+        savedText = text;
+        if (document.activeElement === textarea) textarea.setSelectionRange(caret, caret);
+      }
+    };
+    textarea?.addEventListener("compositionstart", () => { composing = true; });
+    textarea?.addEventListener("compositionend", () => { composing = false; lastInputAt = Date.now(); });
     textarea?.addEventListener("input", () => {
+      lastInputAt = Date.now();
       if (statusEl) statusEl.textContent = "正在保存...";
       clearTimeout(debounceTimer);
-      debounceTimer = setTimeout(() => {
-        updateRecipeNote(recipeId, { text: textarea.value });
-        markSaved();
-      }, 220);
+      debounceTimer = setTimeout(saveText, 220);
     });
-    textarea?.addEventListener("blur", () => {
-      clearTimeout(debounceTimer);
-      updateRecipeNote(recipeId, { text: textarea.value });
-      markSaved();
-    });
+    textarea?.addEventListener("blur", saveText);
 
     // Cook log form
     const logForm = document.getElementById("cook-log-form");
@@ -1448,10 +2089,335 @@
     renderNotesHub();
   }
 
-  function closeRecipeModal() {
-    document.getElementById("recipe-modal")?.classList.add("hidden");
-    state.modalRecipeId = null;
-    document.body.style.overflow = "";
+  // =========================================================================
+  // Picker: choose a dish for one slot from the full list
+  // =========================================================================
+  function batchName(batchIdx) {
+    return state.batches.length > 1 ? `${WEEK_DAYS[batchIdx]}那批` : "本次搭配";
+  }
+
+  function openPicker(batchIdx, slotId) {
+    const batch = state.batches[batchIdx];
+    if (!batch) return;
+    const currentId = batch.slots[slotId];
+    const elsewhere = otherDishIds(batchIdx, slotId);
+    const rows = RECIPES.filter((r) => r.slot === slotId)
+      .map((r) => ({ r, clash: findClashes(r, batch.slots), used: elsewhere.has(r.id) }))
+      .sort((a, b) => {
+        const cost = (x) => (x.r.id === currentId ? -10 : 0) + (x.used ? 4 : 0) + (x.clash.protein ? 2 : 0) + (x.clash.veggie ? 1 : 0);
+        return cost(a) - cost(b) || recipeWeight(b.r) - recipeWeight(a.r);
+      });
+
+    document.getElementById("picker-title").textContent = `挑一道：${DATA.slots[slotId].label}`;
+    document.getElementById("picker-sub").textContent = `放进${batchName(batchIdx)}，选中后会自动锁定`;
+    document.getElementById("picker-list").innerHTML = rows
+      .map(({ r, clash, used }) => {
+        const isCurrent = r.id === currentId;
+        const hits = onHandHits(r).map((id) => INGREDIENT_MAP[id].name);
+        const app = DATA.appliances[r.appliance];
+        const flags = [
+          isCurrent && `<span class="badge badge-late">当前</span>`,
+          `<span class="badge ${app.colorClass}">${app.icon} ${app.short}</span>`,
+          hasAnyNote(r.id) && `<span class="badge badge-note">${noteBadgeText(r.id)}</span>`,
+          hits.length && `<span class="badge badge-late">🧊 用上${escapeHtml(hits.join("、"))}</span>`,
+          used && `<span class="badge badge-early">这周已有</span>`,
+          clash.protein && `<span class="badge badge-early">和另一道主菜同种肉</span>`,
+          clash.veggie && `<span class="badge badge-early">蔬菜有重复</span>`,
+          state.prefs.noSeafood && r.hasSeafood && `<span class="badge badge-early">海鲜</span>`,
+          state.prefs.noSpicy && r.spicy && `<span class="badge badge-early">辣</span>`
+        ].filter(Boolean);
+        return `
+          <li class="picker-row">
+            <button type="button" class="picker-main" data-pick="${r.id}" data-batch="${batchIdx}" ${isCurrent ? "disabled" : ""}>
+              <span class="picker-name">${escapeHtml(r.name)}</span>
+              <span class="slot-badges">${flags.join("")}</span>
+              <span class="picker-time">⏱️ 备 ${r.prepTimeMin} 分 · 烹 ${r.cookTimeMin} 分</span>
+            </button>
+            <button type="button" class="shop-action" data-open-recipe="${r.id}">看做法</button>
+          </li>
+        `;
+      })
+      .join("");
+    openLayer("picker-modal");
+    document.getElementById("picker-list").scrollTop = 0;
+  }
+
+  // =========================================================================
+  // 家里有什么: ingredients to use up first
+  // =========================================================================
+  function renderOnHandPicker() {
+    const el = document.getElementById("onhand-groups");
+    if (!el) return;
+    el.innerHTML = DATA.ingredientGroups
+      .map(
+        (grp) => `
+        <div class="facet-group">
+          <div class="facet-group-title">${escapeHtml(grp.group)}</div>
+          <div class="chip-cloud">
+            ${grp.items
+              .filter((item) => countRecipesWithIngredient(item.id) > 0)
+              .map((item) => {
+                const on = Boolean(state.onHand[item.id]?.on);
+                return `
+                  <button type="button" class="facet-chip ${on ? "selected" : ""}" data-toggle-on-hand="${item.id}" aria-pressed="${on}">
+                    <span>${escapeHtml(item.name)}</span><span class="chip-en">${escapeHtml(item.en)}</span>
+                  </button>`;
+              })
+              .join("")}
+          </div>
+        </div>`
+      )
+      .join("");
+    const n = getOnHandIds().length;
+    const go = document.getElementById("btn-onhand-generate");
+    if (go) {
+      go.disabled = n === 0;
+      go.textContent = n ? `🎲 用这 ${n} 样生成搭配` : "先选几样食材";
+    }
+  }
+
+  function refreshOnHand() {
+    renderOnHandPicker();
+    renderOnHandBar();
+    renderShoppingList();
+  }
+
+  // =========================================================================
+  // Kitchen timers: absolute end times, so a reload or a locked screen cannot lose them
+  // =========================================================================
+  let timers = loadJSON(STORAGE_KEYS.timers, []);
+  let timerTick = null;
+  let audioCtx = null;
+
+  // Browsers only allow sound after a tap, so this must run inside one
+  function unlockAudio() {
+    try {
+      audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+      if (audioCtx.state !== "running") audioCtx.resume();
+    } catch {
+      // No sound available; the timer still shows and vibrates
+    }
+  }
+
+  function startTimer(minutes, label, note = "") {
+    unlockAudio();
+    timers.push({
+      id: `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label,
+      note,
+      endAt: Date.now() + minutes * 60000
+    });
+    saveTimers();
+  }
+
+  function removeTimer(id) {
+    timers = timers.filter((t) => t.id !== id);
+    saveTimers();
+  }
+
+  function saveTimers() {
+    saveJSON(STORAGE_KEYS.timers, timers);
+    renderTimers();
+    updateWakeLock();
+  }
+
+  function beep() {
+    if (navigator.vibrate) navigator.vibrate([300, 150, 300]);
+    if (!audioCtx) return;
+    [0, 0.25, 0.5].forEach((delay) => {
+      const osc = audioCtx.createOscillator();
+      const gain = audioCtx.createGain();
+      const t = audioCtx.currentTime + delay;
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.0001, t);
+      gain.gain.exponentialRampToValueAtTime(0.4, t + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + 0.2);
+      osc.connect(gain).connect(audioCtx.destination);
+      osc.start(t);
+      osc.stop(t + 0.22);
+    });
+  }
+
+  function formatCountdown(ms) {
+    const s = Math.max(0, Math.ceil(ms / 1000));
+    return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  function renderTimers() {
+    const dock = document.getElementById("timer-dock");
+    if (!dock) return;
+    clearTimeout(timerTick);
+    document.body.classList.toggle("has-timers", timers.length > 0);
+    dock.classList.toggle("hidden", !timers.length);
+    if (!timers.length) {
+      dock.innerHTML = "";
+      return;
+    }
+    const now = Date.now();
+    dock.innerHTML = timers
+      .slice()
+      .sort((a, b) => a.endAt - b.endAt)
+      .map((t) => {
+        const left = t.endAt - now;
+        const over = left <= 0;
+        return `
+          <div class="timer-pill ${over ? "over" : ""}" ${over ? `role="alert"` : ""}>
+            <span class="timer-time">${over ? "到点了" : formatCountdown(left)}</span>
+            <span class="timer-label">${escapeHtml(t.label)}${over && t.note ? ` · ${escapeHtml(t.note)}` : ""}</span>
+            <button type="button" class="timer-stop" data-stop-timer="${t.id}" aria-label="${over ? "知道了" : "取消计时"}：${escapeHtml(t.label)}">${over ? "知道了" : "✕"}</button>
+          </div>`;
+      })
+      .join("");
+    // Ring every 4 s for the first minute after a timer runs out
+    const ringing = timers.some((t) => {
+      const overSec = Math.floor((now - t.endAt) / 1000);
+      return overSec >= 0 && overSec < 60 && overSec % 4 === 0;
+    });
+    if (ringing) beep();
+    timerTick = setTimeout(renderTimers, 1000 - (now % 1000));
+  }
+
+  // ----- Keep the screen on while cooking or timing -----
+  let wakeLock = null;
+  let wakeLockPending = false;
+  async function updateWakeLock() {
+    const wanted = Boolean(state.cook) || timers.length > 0;
+    if (!wanted) {
+      wakeLock?.release().catch(() => {});
+      wakeLock = null;
+    } else if (!wakeLock && !wakeLockPending && navigator.wakeLock && document.visibilityState === "visible") {
+      wakeLockPending = true;
+      try {
+        const lock = await navigator.wakeLock.request("screen");
+        lock.addEventListener("release", () => {
+          if (wakeLock === lock) wakeLock = null;
+          renderWakeStatus();
+        });
+        wakeLock = lock;
+      } catch {
+        // Low battery or unsupported: the status line below says so
+      }
+      wakeLockPending = false;
+      if (!state.cook && !timers.length) updateWakeLock(); // closed again while we waited
+    }
+    renderWakeStatus();
+  }
+
+  function renderWakeStatus() {
+    const el = document.getElementById("cook-wake");
+    if (el) el.textContent = wakeLock ? "☀️ 屏幕会一直亮着" : "屏幕常亮没开成，请把手机自动锁屏调长一点";
+  }
+
+  // =========================================================================
+  // Cook mode: one step per screen, large type, timers taken from the step text
+  // =========================================================================
+  function findDurations(text) {
+    const found = new Map();
+    for (const m of text.matchAll(/(第\s*)?(\d+(?:\.\d+)?)(?:\s*[–-]\s*(\d+(?:\.\d+)?))?\s*分钟/g)) {
+      const label = `${m[1] ? "第 " : ""}${m[2]}${m[3] ? `–${m[3]}` : ""} 分钟`;
+      // For a range, ring at the low end so there is time to check
+      if (!found.has(label)) found.set(label, { label, minutes: Number(m[2]), note: m[3] ? `看看好了没，最多 ${m[3]} 分钟` : "" });
+    }
+    return [...found.values()];
+  }
+
+  function openCookMode(recipeId) {
+    if (!RECIPE_MAP[recipeId]) return;
+    state.cook = { recipeId, page: 0 };
+    renderCookPage();
+    openLayer("cook-modal", {
+      focus: document.getElementById("btn-cook-next"),
+      onClose: () => {
+        state.cook = null;
+        updateWakeLock();
+      }
+    });
+    updateWakeLock();
+  }
+
+  function setCookPage(page) {
+    const lastPage = RECIPE_MAP[state.cook.recipeId].steps.length + 1;
+    if (page > lastPage) {
+      closeLayers();
+      return;
+    }
+    state.cook.page = Math.max(0, page);
+    renderCookPage();
+    document.getElementById("cook-body").scrollTop = 0;
+  }
+
+  function amountRows(r) {
+    const row = (name, amount) => `<li><span>${escapeHtml(name)}</span><strong>${escapeHtml(amount)}</strong></li>`;
+    return [...r.ingredients, ...r.seasonings].map((x) => row(x.name, x.amount)).join("");
+  }
+
+  function renderCookPage() {
+    const { recipeId, page } = state.cook;
+    const r = RECIPE_MAP[recipeId];
+    const n = r.steps.length;
+    document.getElementById("cook-title").textContent = r.name;
+    document.getElementById("cook-count").textContent = page === 0 ? "备料" : page > n ? "做完了" : `第 ${page} 步，共 ${n} 步`;
+    document.getElementById("cook-progress").style.width = `${(page / (n + 1)) * 100}%`;
+    document.getElementById("btn-cook-prev").disabled = page === 0;
+    document.getElementById("btn-cook-next").textContent = page === 0 ? "开始第 1 步" : page < n ? "下一步" : page === n ? "做完了" : "关闭";
+
+    const body = document.getElementById("cook-body");
+    if (page === 0) {
+      body.innerHTML = `
+        <p class="cook-lead">先把这些拿出来</p>
+        <ul class="cook-amounts">${amountRows(r)}</ul>
+        <div class="callout callout-warn"><strong>⚠️ 新手避坑</strong>${escapeHtml(r.tips)}</div>`;
+    } else if (page <= n) {
+      const text = r.steps[page - 1];
+      const chips = findDurations(text)
+        .map(
+          (d) =>
+            `<button type="button" class="cook-timer" data-start-timer="${d.minutes}" data-timer-label="${escapeHtml(r.name)}" data-timer-note="${escapeHtml(d.note)}">⏱ ${d.label}</button>`
+        )
+        .join("");
+      body.innerHTML = `
+        <p class="cook-step">${escapeHtml(text)}</p>
+        ${chips ? `<div class="cook-timers">${chips}</div>` : ""}
+        <details class="cook-details"><summary>🧂 看用量</summary><ul class="cook-amounts">${amountRows(r)}</ul></details>`;
+    } else {
+      const rating = getRecipeNote(recipeId).rating;
+      const cookedToday = daysSinceCooked(recipeId) === 0;
+      body.innerHTML = `
+        <p class="cook-lead">这道做得怎么样？</p>
+        <div class="star-picker cook-stars" id="cook-stars">
+          ${[1, 2, 3, 4, 5]
+            .map((v) => `<button type="button" class="star-btn ${rating >= v ? "active" : ""}" data-cook-star="${v}" aria-label="${v} 星">★</button>`)
+            .join("")}
+        </div>
+        <form id="cook-finish-form" class="cook-finish">
+          <input type="text" id="cook-finish-input" class="cook-log-input" placeholder="下次要注意什么？可以不写" autocomplete="off" />
+          <button type="submit" class="btn btn-primary">${cookedToday ? "再记一条" : "记一次打卡"}</button>
+        </form>
+        <p class="cook-hint">打过分和打过卡的菜会影响随机：高分的多出现，低分的和刚做过的少出现。</p>
+        <div class="callout callout-reheat"><strong>🔥 冷藏与复热</strong>${escapeHtml(r.reheatTip)}</div>`;
+    }
+  }
+
+  function addCookLog(recipeId, text) {
+    updateRecipeNote(recipeId, {
+      logs: [
+        { id: `log_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, date: getTodayDateStr(), text },
+        ...getRecipeNote(recipeId).logs
+      ]
+    });
+    refreshViewsAfterNoteChange();
+  }
+
+  function handleCookClick(e) {
+    const star = e.target.closest("[data-cook-star]");
+    if (!star) return;
+    const { recipeId } = state.cook;
+    const val = Number(star.dataset.cookStar);
+    updateRecipeNote(recipeId, { rating: getRecipeNote(recipeId).rating === val ? 0 : val });
+    refreshViewsAfterNoteChange();
+    if (state.modalRecipeId === recipeId) refreshModalNoteUI(recipeId);
+    const rating = getRecipeNote(recipeId).rating;
+    document.querySelectorAll("#cook-stars .star-btn").forEach((b) => b.classList.toggle("active", Number(b.dataset.cookStar) <= rating));
   }
 
   // =========================================================================
@@ -1472,22 +2438,26 @@
       updatedAt: new Date().toISOString(),
       notes: state.notes || {},
       savedCombos: state.savedCombos || [],
-      lastCombo: isValidBatchList(state.batches)
-        ? {
-            mode: state.mode,
-            prefs: state.prefs,
-            batches: state.batches,
-            updatedAt: state.lastComboUpdatedAt || ""
-          }
-        : null,
+      lastCombo: isValidBatchList(state.batches) ? buildLastComboPayload() : null,
       checkedShop: {
         items: state.checkedShop || {},
         updatedAt: state.checkedShopUpdatedAt || ""
-      }
+      },
+      pantry: state.pantry,
+      onHand: state.onHand
     };
   }
 
-  function mergeSyncPayloads(local, remote) {
+  // { [id]: { on, at } } maps: newest change per id wins
+  function mergeFlags(l = {}, r = {}) {
+    const out = { ...l };
+    Object.entries(r).forEach(([id, flag]) => {
+      if (!out[id] || toTs(flag.at) > toTs(out[id].at)) out[id] = flag;
+    });
+    return out;
+  }
+
+  function mergeSyncPayloads(local, remote, { lastSyncedAt = "" } = {}) {
     const safeLocal = local || {};
     const safeRemote = remote || {};
 
@@ -1500,11 +2470,8 @@
     noteKeys.forEach((id) => {
       const l = safeLocal.notes?.[id];
       const r = safeRemote.notes?.[id];
-      if (l && !r) mergedNotes[id] = l;
-      else if (r && !l) mergedNotes[id] = r;
-      else if (l && r) {
-        mergedNotes[id] = toTs(r.updatedAt) > toTs(l.updatedAt) ? r : l;
-      }
+      if (l && r) mergedNotes[id] = mergeNote(l, r, lastSyncedAt);
+      else mergedNotes[id] = l || r;
     });
 
     // 2. Merge saved combos by combo.id + updatedAt
@@ -1543,22 +2510,34 @@
       notes: mergedNotes,
       savedCombos: mergedCombos,
       lastCombo: mergedLastCombo,
-      checkedShop: mergedCheckedShop
+      checkedShop: mergedCheckedShop,
+      pantry: mergeFlags(safeLocal.pantry, safeRemote.pantry),
+      onHand: mergeFlags(safeLocal.onHand, safeRemote.onHand)
     };
 
-    const localCoreStr = JSON.stringify({
+    const stable = (v) =>
+      JSON.stringify(v, (k, x) =>
+        x && typeof x === "object" && !Array.isArray(x)
+          ? Object.fromEntries(Object.keys(x).sort().map((key) => [key, x[key]]))
+          : x
+      );
+    const localCoreStr = stable({
       notes: safeLocal.notes || {},
       savedCombos: safeLocal.savedCombos || [],
       lastCombo: lCombo,
-      checkedShop: lShop
+      checkedShop: lShop,
+      pantry: safeLocal.pantry || {},
+      onHand: safeLocal.onHand || {}
     });
-    const remoteCoreStr = JSON.stringify({
+    const remoteCoreStr = stable({
       notes: safeRemote.notes || {},
       savedCombos: safeRemote.savedCombos || [],
       lastCombo: rCombo,
-      checkedShop: rShop
+      checkedShop: rShop,
+      pantry: safeRemote.pantry || {},
+      onHand: safeRemote.onHand || {}
     });
-    const mergedCoreStr = JSON.stringify(mergedCore);
+    const mergedCoreStr = stable(mergedCore);
 
     return {
       merged: {
@@ -1591,36 +2570,39 @@
       });
     }
 
-    if (merged.lastCombo && isValidBatchList(merged.lastCombo.batches)) {
-      state.mode = merged.lastCombo.mode === "week" ? "week" : "single";
-      if (merged.lastCombo.prefs) {
-        state.prefs = { ...state.prefs, ...merged.lastCombo.prefs };
-      }
-      state.batches = merged.lastCombo.batches;
-      state.lastComboUpdatedAt = merged.lastCombo.updatedAt || "";
-      saveJSON(STORAGE_KEYS.lastCombo, merged.lastCombo);
+    state.pantry = merged.pantry || {};
+    saveJSON(STORAGE_KEYS.pantry, state.pantry);
+    state.onHand = merged.onHand || {};
+    saveJSON(STORAGE_KEYS.onHand, state.onHand);
 
-      // Sync mode & preference controls in DOM
-      document.querySelectorAll(".seg-btn").forEach((b) =>
-        b.classList.toggle("active", b.dataset.mode === state.mode)
-      );
-      const noSea = document.getElementById("pref-no-seafood");
-      const noSpi = document.getElementById("pref-no-spicy");
-      const lazy = document.getElementById("pref-lazy");
-      if (noSea) noSea.checked = Boolean(state.prefs.noSeafood);
-      if (noSpi) noSpi.checked = Boolean(state.prefs.noSpicy);
-      if (lazy) lazy.checked = Boolean(state.prefs.lazy);
-    }
+    if (merged.lastCombo) restoreLastCombo(merged.lastCombo);
+    upgradeOldChecks();
 
     updateNotesNavCount();
     renderComboView();
     renderRecipeLibrary();
     renderNotesHub();
 
-    // If recipe modal is open and user isn't actively editing textarea, refresh modal note UI
-    if (state.modalRecipeId && document.activeElement?.id !== "note-textarea") {
-      openRecipeModal(state.modalRecipeId);
+    // Update only the note widgets & action buttons; never rebuild the modal (that would wipe half-typed input)
+    if (state.modalRecipeId) {
+      refreshModalNoteUI(state.modalRecipeId);
+      renderModalActions(state.modalRecipeId);
     }
+    if (layers.some((l) => l.id === "onhand-modal")) {
+      renderOnHandPicker();
+    }
+  }
+
+  function restoreLastCombo(combo) {
+    if (!isValidBatchList(combo.batches)) return false;
+    state.mode = combo.mode === "week" ? "week" : "single";
+    state.prefs = { ...state.prefs, ...(combo.prefs || {}) };
+    state.batches = combo.batches;
+    state.locks = combo.locks || {};
+    state.lastComboUpdatedAt = combo.updatedAt || "";
+    saveJSON(STORAGE_KEYS.lastCombo, buildLastComboPayload());
+    syncGeneratorControls();
+    return true;
   }
 
   async function ghRequest(url, token, options = {}) {
@@ -1832,6 +2814,7 @@
     state.syncRuntime.error = "";
     state.syncRuntime.lastAttemptAt = Date.now();
     renderSyncUI();
+    let mergedAt = new Date().toISOString();
 
     try {
       const preferredId = forceDiscover ? (state.syncCfg.gistId || "").trim() : (state.syncCfg.gistId || "").trim();
@@ -1845,8 +2828,19 @@
 
       if (!created) {
         const remotePayload = await readGistPayload(gist, token);
+        if (noteDraft.isBusy()) {
+          // User is mid-sentence: leave both sides alone and retry shortly
+          state.syncRuntime.status = "synced";
+          renderSyncUI();
+          scheduleAutoSync();
+          return false;
+        }
+        noteDraft.flush();
         const localPayload = buildLocalSyncPayload();
-        const { merged, localChanged, remoteNeedsPush } = mergeSyncPayloads(localPayload, remotePayload);
+        mergedAt = new Date().toISOString();
+        const { merged, localChanged, remoteNeedsPush } = mergeSyncPayloads(localPayload, remotePayload, {
+          lastSyncedAt: state.syncCfg.lastSyncedAt
+        });
 
         if (localChanged) {
           applyMergedSyncPayload(merged);
@@ -1867,7 +2861,7 @@
         }
       }
 
-      state.syncCfg.lastSyncedAt = new Date().toISOString();
+      state.syncCfg.lastSyncedAt = mergedAt;
       saveJSON(STORAGE_KEYS.syncCfg, state.syncCfg);
       state.syncRuntime.status = "synced";
       state.syncRuntime.error = "";
@@ -1920,13 +2914,7 @@
     if (visBtn) visBtn.textContent = "显示";
     if (gistInput) gistInput.value = state.syncCfg.gistId || "";
     renderSyncUI();
-    document.getElementById("sync-modal")?.classList.remove("hidden");
-    document.body.style.overflow = "hidden";
-  }
-
-  function closeSyncModal() {
-    document.getElementById("sync-modal")?.classList.add("hidden");
-    document.body.style.overflow = "";
+    openLayer("sync-modal");
   }
 
   function registerServiceWorker() {
@@ -1944,7 +2932,7 @@
   // =========================================================================
   // Backup / Restore Modal
   // =========================================================================
-  function openBackupModal() {
+  function renderBackupStats() {
     const statsEl = document.getElementById("backup-stats");
     if (statsEl) {
       const noteCount = countNotedRecipes();
@@ -1955,13 +2943,11 @@
       const comboCount = getActiveSavedCombos().length;
       statsEl.innerHTML = `当前本地已保存：<strong>${noteCount}</strong> 道菜谱笔记（含 <strong>${logCount}</strong> 条打卡记录）· <strong>${comboCount}</strong> 套收藏搭配`;
     }
-    document.getElementById("backup-modal")?.classList.remove("hidden");
-    document.body.style.overflow = "hidden";
   }
 
-  function closeBackupModal() {
-    document.getElementById("backup-modal")?.classList.add("hidden");
-    document.body.style.overflow = "";
+  function openBackupModal() {
+    renderBackupStats();
+    openLayer("backup-modal");
   }
 
   function exportNotesBackup() {
@@ -1995,26 +2981,50 @@
         }
         if (parsed.notes && typeof parsed.notes === "object") {
           const now = new Date().toISOString();
-          Object.entries(parsed.notes).forEach(([id, n]) => {
-            if (n && typeof n === "object") {
-              state.notes[id] = { ...n, updatedAt: n.updatedAt || now };
-            }
+          Object.entries(parsed.notes).forEach(([id, raw]) => {
+            if (!raw || typeof raw !== "object" || raw.deleted) return;
+            const mine = normalizeNote(state.notes[id]);
+            const backup = normalizeNote(raw);
+            let changed = false;
+            NOTE_FIELDS.forEach((f) => {
+              const empty = f === "tags" ? !mine.tags.length : f === "text" ? !(mine.text || "").trim() : !mine[f];
+              const has = f === "tags" ? backup.tags.length : f === "text" ? Boolean((backup.text || "").trim()) : Boolean(backup[f]);
+              if (empty && has) {
+                mine[f] = backup[f];
+                mine[`${f}At`] = now;
+                changed = true;
+              }
+            });
+            const have = new Set(mine.logs.map((l) => l.id));
+            const restored = [];
+            backup.logs.forEach((l) => {
+              if (!l || !l.id) return;
+              let logId = l.id;
+              while (mine.deletedLogs[logId]) logId += "r"; // new id, so old delete records don't remove it again
+              if (!have.has(logId)) restored.push({ ...l, id: logId });
+            });
+            if (!changed && !restored.length) return;
+            mine.logs = [...mine.logs, ...restored].sort((x, y) => `${y.date}|${y.id}`.localeCompare(`${x.date}|${x.id}`));
+            mine.deleted = false;
+            mine.updatedAt = now;
+            state.notes[id] = mine;
           });
           saveJSON(STORAGE_KEYS.notes, state.notes);
         }
         if (Array.isArray(parsed.savedCombos)) {
-          const existingIds = new Set(state.savedCombos.map((c) => c.id));
+          const existingIds = new Set(getActiveSavedCombos().map((c) => c.id));
           const now = new Date().toISOString();
           parsed.savedCombos.forEach((c) => {
-            if (c && c.id && !existingIds.has(c.id)) {
-              state.savedCombos.unshift({ ...c, updatedAt: c.updatedAt || now });
+            if (c && c.id && !c.deleted && !existingIds.has(c.id)) {
+              state.savedCombos = state.savedCombos.filter((x) => x.id !== c.id);
+              state.savedCombos.unshift({ ...c, deleted: false, updatedAt: now });
             }
           });
           saveJSON(STORAGE_KEYS.savedCombos, state.savedCombos);
         }
         updateNotesNavCount();
         refreshViewsAfterNoteChange();
-        openBackupModal();
+        renderBackupStats();
         scheduleAutoSync();
         showToast("已成功导入笔记与收藏！");
       } catch {
@@ -2031,7 +3041,10 @@
     state.view = viewName;
     document.querySelectorAll(".nav-tab").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.view === viewName);
+      if (btn.dataset.view === viewName) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     });
+    window.scrollTo(0, 0);
     document.querySelectorAll(".view-section").forEach((sec) => {
       sec.classList.toggle("active", sec.id === `view-${viewName}`);
     });
@@ -2078,34 +3091,50 @@
 
     // Generator mode toggle
     document.querySelectorAll(".seg-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const nextMode = btn.dataset.mode;
-        if (nextMode === state.mode) return;
-        state.mode = nextMode;
-        state.locks = {};
-        document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === nextMode));
-        generateBatches();
-      });
+      btn.addEventListener("click", () => setMode(btn.dataset.mode));
     });
 
     // Generator preference checkboxes
-    document.getElementById("pref-no-seafood")?.addEventListener("change", (e) => {
-      state.prefs.noSeafood = e.target.checked;
+    document.getElementById("pref-no-seafood")?.addEventListener("change", (e) => setPreference("noSeafood", e.target.checked));
+    document.getElementById("pref-no-spicy")?.addEventListener("change", (e) => setPreference("noSpicy", e.target.checked));
+    document.getElementById("pref-lazy")?.addEventListener("change", (e) => setPreference("lazy", e.target.checked));
+
+    // Generate, undo & save combo buttons
+    const generateFresh = () => {
       generateBatches();
+      toastWithUndo("已重新生成搭配");
+    };
+    document.getElementById("btn-generate")?.addEventListener("click", generateFresh);
+    document.getElementById("btn-undo-combo")?.addEventListener("click", undoCombo);
+
+    // Ingredients at home
+    document.getElementById("btn-open-onhand")?.addEventListener("click", () => {
+      renderOnHandPicker();
+      openLayer("onhand-modal");
     });
-    document.getElementById("pref-no-spicy")?.addEventListener("change", (e) => {
-      state.prefs.noSpicy = e.target.checked;
-      generateBatches();
+    document.getElementById("onhand-groups")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-toggle-on-hand]");
+      if (!chip) return;
+      const id = chip.dataset.toggleOnHand;
+      setFlags("onHand", [id], !state.onHand[id]?.on);
+      refreshOnHand();
+      document.querySelector(`[data-toggle-on-hand="${id}"]`)?.focus({ preventScroll: true });
     });
-    document.getElementById("pref-lazy")?.addEventListener("change", (e) => {
-      state.prefs.lazy = e.target.checked;
-      generateBatches();
+    document.getElementById("btn-onhand-clear")?.addEventListener("click", () => {
+      setFlags("onHand", getOnHandIds(), false);
+      refreshOnHand();
+    });
+    document.getElementById("btn-onhand-generate")?.addEventListener("click", () => {
+      closeLayers(1, () => {
+        generateBatches();
+        const { used, unused } = splitOnHandByUse(state.batches);
+        toastWithUndo(`用上了 ${used.length} 样${unused.length ? `，没用上：${unused.map((id) => INGREDIENT_MAP[id].name).join("、")}` : ""}`);
+      });
     });
 
-    // Generate & Save Combo buttons
-    document.getElementById("btn-generate")?.addEventListener("click", () => {
-      generateBatches();
-      showToast("已重新生成均衡备餐搭配！");
+    // Phone tabs on the home view
+    document.querySelectorAll(".home-tab").forEach((btn) => {
+      btn.addEventListener("click", () => setHomePane(btn.dataset.pane));
     });
 
     document.getElementById("btn-save-combo")?.addEventListener("click", () => {
@@ -2139,6 +3168,8 @@
         const slotId = actionBtn.dataset.slot;
         if (actionBtn.dataset.action === "lock") {
           toggleSlotLock(bIdx, slotId);
+        } else if (actionBtn.dataset.action === "pick") {
+          openPicker(bIdx, slotId);
         } else if (actionBtn.dataset.action === "swap") {
           swapSingleSlot(bIdx, slotId);
         }
@@ -2151,20 +3182,45 @@
     });
 
     // Shopping list checkboxes & buttons
-    document.getElementById("shopping-list-body")?.addEventListener("click", (e) => {
-      const li = e.target.closest(".shop-item");
-      if (!li) return;
-      const key = li.dataset.shopKey;
-      const cb = li.querySelector("input[type='checkbox']");
-      const nextVal = e.target === cb ? cb.checked : !state.checkedShop[key];
-      if (nextVal) {
-        state.checkedShop[key] = true;
-      } else {
-        delete state.checkedShop[key];
-      }
-      if (cb) cb.checked = nextVal;
-      li.classList.toggle("checked", nextVal);
+    const shopBody = document.getElementById("shopping-list-body");
+    shopBody?.addEventListener("change", (e) => {
+      const key = e.target.closest(".shop-item")?.dataset.shopKey;
+      const item = buildShoppingItems().find((i) => i.key === key);
+      if (!item) return;
+      if (e.target.checked) state.checkedShop[key] = item.uses.map((u) => u.recipeId);
+      else delete state.checkedShop[key];
       persistCheckedShop();
+      renderShoppingList();
+      shopBody.querySelector(`[data-shop-key="${key}"] input`)?.focus({ preventScroll: true });
+    });
+    shopBody?.addEventListener("click", (e) => {
+      const btn = e.target.closest(".shop-action");
+      if (!btn) return;
+      if (btn.dataset.stockOn) {
+        setFlags("pantry", [btn.dataset.stockOn], true);
+      } else if (btn.dataset.stockOff) {
+        setFlags("pantry", [btn.dataset.stockOff], false);
+      } else if ("stockAll" in btn.dataset) {
+        setFlags("pantry", buildShoppingItems().filter((i) => i.aisle === "pantry" && i.status === "buy").map((i) => i.id), true);
+      } else if (btn.dataset.removeOnHand) {
+        setFlags("onHand", [btn.dataset.removeOnHand], false);
+        renderOnHandBar();
+      }
+      renderShoppingList();
+    });
+    document.getElementById("on-hand-bar")?.addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-remove-on-hand]");
+      if (!chip) return;
+      setFlags("onHand", [chip.dataset.removeOnHand], false);
+      refreshOnHand();
+    });
+
+    // Timeline ticks
+    document.getElementById("timeline-body")?.addEventListener("change", (e) => {
+      const stepKey = e.target.dataset.timelineStep;
+      if (!stepKey) return;
+      toggleTimelineStep(stepKey);
+      document.querySelector(`[data-timeline-step="${stepKey}"]`)?.focus({ preventScroll: true });
     });
 
     document.getElementById("btn-copy-shopping")?.addEventListener("click", copyShoppingListToClipboard);
@@ -2172,7 +3228,7 @@
       state.checkedShop = {};
       persistCheckedShop();
       renderShoppingList();
-      showToast("已重置采购清单勾选状态");
+      showToast("已清空「已买」，家里常备的没动");
     });
 
     // View 2: Search & Filters
@@ -2220,17 +3276,14 @@
         document.querySelectorAll(".facet-panel").forEach((p) => p.classList.toggle("active", p.id === `facet-${tab.dataset.facet}`));
         if (!state.filters.facetOpen) {
           state.filters.facetOpen = true;
-          document.getElementById("facet-body")?.classList.remove("hidden");
-          const tBtn = document.getElementById("btn-toggle-facet");
-          if (tBtn) tBtn.textContent = "收起筛选 ▴";
+          renderFacetToggle();
         }
       });
     });
 
     document.getElementById("btn-toggle-facet")?.addEventListener("click", (e) => {
       state.filters.facetOpen = !state.filters.facetOpen;
-      document.getElementById("facet-body")?.classList.toggle("hidden", !state.filters.facetOpen);
-      e.target.textContent = state.filters.facetOpen ? "收起筛选 ▴" : "展开筛选 ▾";
+      renderFacetToggle();
     });
 
     document.querySelectorAll(".mode-pill").forEach((btn) => {
@@ -2289,15 +3342,19 @@
       const loadBtn = e.target.closest("[data-load-combo]");
       if (loadBtn) {
         const found = state.savedCombos.find((c) => c.id === loadBtn.dataset.loadCombo);
-        if (found) {
+        if (found && isValidBatchList(found.batches)) {
+          rememberCombo();
           state.mode = found.mode || (found.batches.length > 1 ? "week" : "single");
           state.batches = JSON.parse(JSON.stringify(found.batches));
           state.locks = {};
-          document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
-          persistLastCombo();
-          renderComboView();
+          keepBoughtFor(new Set());
+          syncGeneratorControls();
+          commitCombo();
           switchView("generator");
-          showToast("已载入收藏的备餐搭配！");
+          setHomePane("combo");
+          toastWithUndo("已载入收藏的搭配");
+        } else if (found) {
+          showToast("这套里有已经下架的菜，载入不了");
         }
         return;
       }
@@ -2315,18 +3372,63 @@
       }
     });
 
-    // Recipe Modal close
-    document.getElementById("btn-close-modal")?.addEventListener("click", closeRecipeModal);
-    document.getElementById("recipe-modal")?.addEventListener("click", (e) => {
-      if (e.target.id === "recipe-modal") closeRecipeModal();
+    // Every dialog: ✕ button or a click on the backdrop
+    document.querySelectorAll(".modal-backdrop, .cook-screen").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target === el || e.target.closest(".modal-close")) closeLayers();
+      });
+    });
+
+    // Buttons that appear in several places: open recipe, pick a dish, cook, timers
+    document.addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-pick], [data-cook], [data-start-timer], [data-stop-timer], #picker-list [data-open-recipe]");
+      if (!btn || btn.disabled) return;
+      if (btn.dataset.pick) {
+        closeLayers(layers.length, () => pickRecipeForBatch(Number(btn.dataset.batch), btn.dataset.pick));
+      } else if (btn.dataset.cook) {
+        openCookMode(btn.dataset.cook);
+      } else if (btn.dataset.startTimer) {
+        startTimer(Number(btn.dataset.startTimer), btn.dataset.timerLabel, btn.dataset.timerNote);
+      } else if (btn.dataset.stopTimer) {
+        removeTimer(btn.dataset.stopTimer);
+      } else if (btn.dataset.openRecipe) {
+        openRecipeModal(btn.dataset.openRecipe);
+      }
+    });
+
+    // After a reload with timers still running, the first tap anywhere brings the sound back
+    document.addEventListener("pointerdown", () => {
+      if (timers.length) unlockAudio();
+    });
+
+    // Cards act as buttons for the keyboard too
+    document.addEventListener("keydown", (e) => {
+      if ((e.key === "Enter" || e.key === " ") && e.target.matches("[role='button'][tabindex]")) {
+        e.preventDefault();
+        e.target.click();
+      }
+    });
+
+    // Cook mode
+    document.getElementById("btn-cook-prev")?.addEventListener("click", () => setCookPage(state.cook.page - 1));
+    document.getElementById("btn-cook-next")?.addEventListener("click", () => setCookPage(state.cook.page + 1));
+    document.getElementById("cook-body")?.addEventListener("click", handleCookClick);
+    document.getElementById("cook-body")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const input = document.getElementById("cook-finish-input");
+      addCookLog(state.cook.recipeId, input.value.trim() || "做了一次");
+      if (state.modalRecipeId === state.cook.recipeId) refreshModalNoteUI(state.cook.recipeId);
+      renderCookPage();
+      showToast("已打卡，记在这道菜的笔记里");
+    });
+    document.addEventListener("keydown", (e) => {
+      if (!state.cook || e.target.matches("input, textarea")) return;
+      if (e.key === "ArrowRight") setCookPage(state.cook.page + 1);
+      if (e.key === "ArrowLeft") setCookPage(state.cook.page - 1);
     });
 
     // Cloud Sync Modal events
     document.getElementById("btn-open-sync")?.addEventListener("click", openSyncModal);
-    document.getElementById("btn-close-sync")?.addEventListener("click", closeSyncModal);
-    document.getElementById("sync-modal")?.addEventListener("click", (e) => {
-      if (e.target.id === "sync-modal") closeSyncModal();
-    });
     document.getElementById("btn-quick-sync")?.addEventListener("click", () => {
       syncWithGitHub({ silent: false });
     });
@@ -2370,7 +3472,10 @@
 
     // Auto-pull when returning to tab or coming back online
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible" && state.syncCfg.token) {
+      if (document.visibilityState !== "visible") return;
+      renderTimers();
+      updateWakeLock(); // the system drops the lock whenever the page is hidden
+      if (state.syncCfg.token) {
         const elapsed = Date.now() - state.syncRuntime.lastAttemptAt;
         if (elapsed > 20000) {
           syncWithGitHub({ silent: true });
@@ -2385,10 +3490,6 @@
 
     // Backup Modal
     document.getElementById("btn-open-backup")?.addEventListener("click", openBackupModal);
-    document.getElementById("btn-close-backup")?.addEventListener("click", closeBackupModal);
-    document.getElementById("backup-modal")?.addEventListener("click", (e) => {
-      if (e.target.id === "backup-modal") closeBackupModal();
-    });
     document.getElementById("btn-export-json")?.addEventListener("click", exportNotesBackup);
     document.getElementById("input-import-json")?.addEventListener("change", (e) => {
       const file = e.target.files?.[0];
@@ -2396,14 +3497,6 @@
       e.target.value = "";
     });
 
-    // Escape key closes modals
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        if (state.modalRecipeId) closeRecipeModal();
-        else if (!document.getElementById("sync-modal")?.classList.contains("hidden")) closeSyncModal();
-        else closeBackupModal();
-      }
-    });
   }
 
   // =========================================================================
@@ -2416,30 +3509,22 @@
     renderSyncUI();
     registerServiceWorker();
 
+    initLayers();
+    renderFacetToggle();
+    setHomePane(loadJSON(STORAGE_KEYS.ui, {}).pane || "combo", { scroll: false });
+    renderTimers();
+    updateWakeLock();
+
     // Restore last combo if valid, otherwise generate fresh
     const saved = loadJSON(STORAGE_KEYS.lastCombo, null);
-    if (saved && isValidBatchList(saved.batches)) {
-      state.mode = saved.mode === "week" ? "week" : "single";
-      if (saved.prefs) {
-        state.prefs = { ...state.prefs, ...saved.prefs };
-      }
-      state.batches = saved.batches;
-      state.lastComboUpdatedAt = saved.updatedAt || "";
-      document.querySelectorAll(".seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.mode === state.mode));
-      const noSea = document.getElementById("pref-no-seafood");
-      const noSpi = document.getElementById("pref-no-spicy");
-      const lazy = document.getElementById("pref-lazy");
-      if (noSea) noSea.checked = Boolean(state.prefs.noSeafood);
-      if (noSpi) noSpi.checked = Boolean(state.prefs.noSpicy);
-      if (lazy) lazy.checked = Boolean(state.prefs.lazy);
+    if (saved && restoreLastCombo(saved)) {
+      upgradeOldChecks();
       renderComboView();
-      renderFacetPanels();
-      renderRecipeLibrary();
     } else {
       generateBatches({ markTimestamp: false });
-      renderFacetPanels();
-      renderRecipeLibrary();
     }
+    renderFacetPanels();
+    renderRecipeLibrary();
 
     // Auto-pull latest notes & combo from GitHub Gist if connected
     if (state.syncCfg.token) {
